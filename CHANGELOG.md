@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.28.3](https://github.com/avihut/daft/compare/v1.28.2...v1.28.3) - 2026-11-30
+
+
+### Bug Fixes
+
+- **deps**: Clear the url advisory and pin cargo-deny's unmaintained scope (#1077)
 ## [1.28.2](https://github.com/avihut/daft/compare/v1.28.1...v1.28.2) - 2026-11-21
 
 
