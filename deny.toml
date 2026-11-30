@@ -30,6 +30,11 @@ no-default-features = false
 # security alerts (broader coverage, gated in CI).
 version = 2
 yanked = "deny"
+# why: pinned rather than left to cargo-deny's default, which 0.22.0 narrowed
+#      from `all` to `workspace`. Under `workspace` an unmaintained crate we
+#      reach only transitively passes without a word. Keep this explicit so a
+#      cargo-deny bump cannot change the policy.
+unmaintained = "all"
 ignore = [
     # why: `unmaintained` advisory, not a security CVE. bincode 1.x reached
     #      an explicit "feature-complete, no further releases" state after
