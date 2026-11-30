@@ -161,7 +161,7 @@ sysinfo = { version = "0.40.0", default-features = false, features = ["system"] 
 libc = "0.2"
 # `fs` adds mkfifo/open for the governor's POSIX jobserver FIFO (#678).
 # `poll` adds the rail key listener's cancellable /dev/tty read (#729).
-nix = { version = "0.31", features = ["signal", "term", "fs", "poll"] }
+nix = { version = "0.32", features = ["signal", "term", "fs", "poll"] }
 
 [dev-dependencies]
 tempfile = "3.8"
