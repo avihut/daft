@@ -27,6 +27,28 @@ For the YAML schema, see [YAML reference](/hooks/yaml-reference).
 | `pre-merge`            | After pre-flight checks pass, before the merge runs            | Target worktree                      |
 | `post-merge`           | After the merge operation completes (success/conflict/aborted) | Target worktree                      |
 
+### What a pre-create hook sees
+
+A `worktree-pre-create` hook runs while the source worktree still has its
+uncommitted changes, also when the command is going to carry them (`daft start`
+by default, `daft go --carry`, `daft start --fork --carry`):
+
+- A hook that requires a clean working tree stops the command when there are
+  changes.
+- If there are changes to carry, what the hook writes to the source worktree is
+  carried with them.
+- If the hook fails, the changes are still in the source.
+
+Which hook runs depends on its kind:
+
+- **YAML jobs** come from the target branch, or else from its base branch or the
+  default branch. An edit to `daft.yml` in the source worktree has no effect on
+  this hook until it is committed there.
+- **Scripts** in `.daft/hooks/` come from the source worktree as it is, so an
+  untracked or edited `worktree-pre-create` script is the one that runs.
+
+Both run only in a [trusted repository](/hooks/trust-and-security).
+
 ### Execution order during clone
 
 When running `daft clone`, hooks fire in this order:

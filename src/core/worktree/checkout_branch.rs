@@ -69,8 +69,6 @@ pub struct CheckoutBranchResult {
     pub base_branch: String,
     pub worktree_path: PathBuf,
     pub cd_target: PathBuf,
-    pub stash_applied: bool,
-    pub stash_conflict: bool,
     pub push_set: bool,
     pub push_skipped: bool,
     pub git_dir: PathBuf,
@@ -253,8 +251,10 @@ pub fn execute(
         );
     }
 
-    // Stash uncommitted changes if carry is enabled
-    let (stash_created, carry_source) = stash_if_carry(params, git, &base_branch, sink)?;
+    // Where the changes come from, while we are still here
+    let cwd = get_current_directory()?;
+    let carry_source = carry_source(params, should_carry, git, &base_branch, sink)?
+        .and_then(|dir| super::dirty_source(dir, sink));
 
     // Run pre-create hook
     let hook_ctx = HookContext::new(
@@ -304,7 +304,6 @@ pub fn execute(
                 detail: "failed (see below)".to_string(),
             },
         );
-        restore_stash_on_failure(stash_created, carry_source.as_deref(), git, sink);
         anyhow::bail!("Failed to create git worktree: {}", e);
     }
     // Remember what this worktree is for (see checkout.rs). Best-effort.
@@ -346,11 +345,6 @@ pub fn execute(
         StageEvent::Completed { annotation: None },
     );
 
-    // Auto-add worktree parent directory to .gitignore for in-repo layouts
-    if let Err(e) = auto_gitignore_if_needed(project_root, &worktree_path, params.layout.as_ref()) {
-        sink.on_warning(&format!("Could not update .gitignore: {e}"));
-    }
-
     sink.on_step(&format!(
         "Changing directory to worktree: {}",
         worktree_path.display()
@@ -359,15 +353,18 @@ pub fn execute(
     // would otherwise be re-resolved against the new worktree by everything
     // below (shared linking, the copy stage, DAFT_WORKTREE_PATH). See
     // `super::normalize_worktree_path`.
+    let created_at = worktree_path.clone();
     let worktree_path = super::normalize_worktree_path(worktree_path)?;
     change_directory(&worktree_path)?;
 
-    // Apply stashed changes
-    if stash_created {
-        sink.on_stage(&StepKey::new(StageId::Carry), StageEvent::Started);
+    if should_carry {
+        super::carry_into(carry_source.as_deref(), &worktree_path, &cwd, sink);
     }
-    let (stash_applied, stash_conflict) = apply_stash(stash_created, git, sink);
-    super::resolve_carry_row(should_carry, stash_created, stash_applied, sink);
+    // Auto-add worktree parent directory to .gitignore for in-repo layouts.
+    // After the carry: this edits the source, and is not a change to carry.
+    if let Err(e) = auto_gitignore_if_needed(project_root, &created_at, params.layout.as_ref()) {
+        sink.on_warning(&format!("Could not update .gitignore: {e}"));
+    }
 
     // Push and set upstream. A pre-push gate refusal is deferred, not an
     // immediate bail: the worktree must still be fully initialized
@@ -520,8 +517,6 @@ pub fn execute(
         base_branch: checkout_base,
         worktree_path,
         cd_target: get_current_directory()?,
-        stash_applied,
-        stash_conflict,
         push_set,
         push_skipped,
         git_dir,
@@ -728,26 +723,17 @@ fn select_checkout_base(
     }
 }
 
-/// Stash uncommitted changes if carry behavior is enabled.
-///
-/// Returns (stash_created, carry_source_path).
-fn stash_if_carry(
+/// The worktree to carry uncommitted changes from, if any.
+fn carry_source(
     params: &CheckoutBranchParams,
+    should_carry: bool,
     git: &GitCommand,
     base_branch: &str,
     sink: &mut impl ProgressSink,
-) -> Result<(bool, Option<PathBuf>)> {
-    let should_carry = if params.carry {
-        true
-    } else if params.no_carry {
-        false
-    } else {
-        params.checkout_branch_carry
-    };
-
+) -> Result<Option<PathBuf>> {
     if !should_carry {
         sink.on_step("Skipping carry (--no-carry flag set or carry disabled in config)");
-        return Ok((false, None));
+        return Ok(None);
     }
 
     // Determine the carry source worktree
@@ -767,14 +753,14 @@ fn stash_if_carry(
                     "No worktree found for base branch '{}', skipping carry",
                     base_branch
                 ));
-                return Ok((false, None));
+                return Ok(None);
             }
             Err(e) => {
                 sink.on_warning(&format!(
                     "Could not look up worktree for base branch '{}': {e}",
                     base_branch
                 ));
-                return Ok((false, None));
+                return Ok(None);
             }
         }
     } else {
@@ -784,90 +770,26 @@ fn stash_if_carry(
             Some(get_current_directory()?)
         } else {
             sink.on_step("Skipping carry (not inside a worktree)");
-            return Ok((false, None));
+            return Ok(None);
         }
     };
 
     let carry_path = carry_source.as_ref().unwrap();
-    // Never stash a worktree paused mid-operation. `git stash push` on a
-    // half-done rebase can even succeed — reverting a resolved conflict back
-    // to the upstream content — after which `git rebase --continue` sees an
-    // empty patch and silently drops the commit from the branch. The lookup
-    // above can resolve such a worktree precisely because it recovers
-    // mid-operation identity (op_state), and the current-worktree arm can be
-    // sitting in one too.
+    // Never carry from a worktree paused mid-operation. Clearing a half-done
+    // rebase would revert a resolved conflict back to the upstream content,
+    // after which `git rebase --continue` sees an empty patch and silently
+    // drops the commit from the branch. The lookup above can resolve such a
+    // worktree precisely because it recovers mid-operation identity (op_state),
+    // and the current-worktree arm can be sitting in one too.
     if let Some(op) = crate::git::op_state::probe_op_state(carry_path) {
         sink.on_step(&format!(
             "Skipping carry: worktree at '{}' is {}",
             carry_path.display(),
             op.kind.label()
         ));
-        return Ok((false, None));
+        return Ok(None);
     }
-    change_directory(carry_path)?;
-
-    match git.has_uncommitted_changes() {
-        Ok(true) => {
-            sink.on_step(&format!(
-                "Stashing uncommitted changes from '{}'...",
-                carry_path.display()
-            ));
-            if let Err(e) = git.stash_push_with_untracked("daft: carry changes to new worktree") {
-                anyhow::bail!("Failed to stash uncommitted changes: {e}");
-            }
-            Ok((true, carry_source))
-        }
-        Ok(false) => {
-            sink.on_step("No uncommitted changes to carry");
-            Ok((false, carry_source))
-        }
-        Err(e) => {
-            sink.on_warning(&format!("Could not check for uncommitted changes: {e}"));
-            Ok((false, carry_source))
-        }
-    }
-}
-
-/// Restore stashed changes when worktree creation fails.
-fn restore_stash_on_failure(
-    stash_created: bool,
-    carry_source: Option<&Path>,
-    git: &GitCommand,
-    sink: &mut impl ProgressSink,
-) {
-    if stash_created {
-        if let Some(carry_path) = carry_source {
-            change_directory(carry_path).ok();
-        }
-        sink.on_step("Restoring stashed changes due to worktree creation failure...");
-        if let Err(pop_err) = git.stash_pop() {
-            sink.on_warning(&format!(
-                "Your changes are still in the stash. Run 'git stash pop' to restore them. Error: {pop_err}"
-            ));
-        }
-    }
-}
-
-/// Apply stashed changes to the new worktree.
-fn apply_stash(
-    stash_created: bool,
-    git: &GitCommand,
-    sink: &mut impl ProgressSink,
-) -> (bool, bool) {
-    if stash_created {
-        sink.on_step("Applying stashed changes to new worktree...");
-        if let Err(e) = git.stash_pop() {
-            sink.on_warning(&format!(
-                "Stash could not be applied cleanly. Resolve conflicts and run 'git stash pop'. Error: {e}"
-            ));
-            (false, true)
-        } else {
-            sink.on_step("Changes successfully applied to new worktree");
-            (true, false)
-        }
-    } else {
-        (false, false)
-    }
+    Ok(carry_source)
 }
 
 /// Push and set upstream tracking if the setting is enabled.

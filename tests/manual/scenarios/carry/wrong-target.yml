@@ -1,0 +1,112 @@
+name: The target has to be the worktree that was named
+description: >
+  #1082: from a directory that isn't a worktree any more git finds another one,
+  and applies the changes to that: the source itself, a third worktree, another
+  repository. Where they already are, applying them does nothing and succeeds,
+  and the source was cleared all the same. Nothing is applied there now, nothing
+  is cleared, and carry exits 1. The same worktree under another spelling is
+  skipped, as it always was.
+
+repos:
+  - name: test-repo
+    use_fixture: standard-remote
+
+steps:
+  - name:
+      Worktrees in the repository, and a way to put something in a worktree's
+      place
+    run: |
+      set -euo pipefail
+      git clone -q $REMOTE_TEST_REPO repo
+      cd repo
+      echo /wt/ > .gitignore && git add .gitignore && git commit -qm ignore
+      git worktree add -q -b third $WORK_DIR/third
+      git worktree add -q -b feat wt/feat
+      git worktree add -q -b other $WORK_DIR/other
+      cat > $WORK_DIR/reset <<'RESET'
+      cd $WORK_DIR/repo
+      git reset -q --hard && git clean -qfd
+      for w in $WORK_DIR/third $WORK_DIR/other; do git -C $w reset -q --hard; git -C $w clean -qfd; done
+      [ ! -e wt/feat ] && [ ! -L wt/feat ] || mv wt/feat $WORK_DIR/old-$RANDOM$RANDOM$RANDOM
+      RESET
+      cat > $WORK_DIR/dirty <<'DIRTY'
+      echo MY-WORK > main.py; echo new > mine.txt; git add -A
+      DIRTY
+      cat > $WORK_DIR/whole <<'WHOLE'
+      [ "$(cat main.py mine.txt | tr '\n' ' ')" = "MY-WORK new " ]
+      [ "$(git diff --cached --name-only | tr '\n' ' ')" = "main.py mine.txt " ]
+      for w in $WORK_DIR/repo $WORK_DIR/third $WORK_DIR/other $WORK_DIR/clone; do
+        [ "$w" = "$PWD" ] || [ ! -d $w ] || [ -z "$(git -C $w status --porcelain)" ] || { echo "$w was touched"; exit 1; }
+      done
+      WHOLE
+      mv wt/feat $WORK_DIR/feat-moved
+    expect:
+      exit_code: 0
+
+  - name: A plain directory, in the source and in a third worktree
+    run: |
+      set -euo pipefail
+      for src in $WORK_DIR/repo $WORK_DIR/third; do
+        . $WORK_DIR/reset
+        mkdir -p wt/feat
+        cd $src
+        . $WORK_DIR/dirty
+        rc=0; DAFT_CD_FILE=$WORK_DIR/cd daft carry feat > $WORK_DIR/out 2>&1 || rc=$?
+        cat $WORK_DIR/out
+        [ $rc -eq 1 ]
+        . $WORK_DIR/whole
+        [ "$(cd "$(cat $WORK_DIR/cd)" && pwd -P)" = "$(pwd -P)" ]
+      done
+    expect:
+      exit_code: 0
+      output_contains:
+        - "is not another worktree of this repository"
+        - "The source still has all the changes."
+
+  - name: Another repository, and links to the source and to another worktree
+    run: |
+      set -euo pipefail
+      for what in clone source another; do
+        . $WORK_DIR/reset
+        case $what in
+          clone) git clone -q --shared $WORK_DIR/repo wt/feat ;;
+          source) ln -s $WORK_DIR/repo wt/feat ;;
+          another) ln -s $WORK_DIR/other wt/feat ;;
+        esac
+        cd $WORK_DIR/third
+        . $WORK_DIR/dirty
+        rc=0; daft carry feat > $WORK_DIR/out 2>&1 || rc=$?
+        echo "$what: exit $rc"
+        [ $rc -eq 1 ]
+        . $WORK_DIR/whole
+      done
+    expect:
+      exit_code: 0
+
+  - name: A link to where the worktree was moved is the worktree
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      ln -s $WORK_DIR/feat-moved wt/feat
+      . $WORK_DIR/dirty
+      daft carry feat
+      [ -z "$(git status --porcelain)" ]
+      [ "$(cat $WORK_DIR/feat-moved/main.py $WORK_DIR/feat-moved/mine.txt | tr '\n' ' ')" = "MY-WORK new " ]
+    expect:
+      exit_code: 0
+
+  - name: The worktree you are in, under another spelling, is skipped
+    run: |
+      set -euo pipefail
+      mkdir $WORK_DIR/before
+      git clone -q $REMOTE_TEST_REPO $WORK_DIR/before/r
+      git -C $WORK_DIR/before/r worktree add -q -b here $WORK_DIR/before/here
+      mv $WORK_DIR/before $WORK_DIR/after && ln -s $WORK_DIR/after $WORK_DIR/before
+      cd $WORK_DIR/before/here
+      echo MY-WORK > main.py && echo new > mine.txt && git add -A
+      daft carry here
+      [ "$(cat main.py mine.txt | tr '\n' ' ')" = "MY-WORK new " ]
+    expect:
+      exit_code: 0
+      output_contains:
+        - "Skipping 'here': already in this worktree"

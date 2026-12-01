@@ -1,0 +1,36 @@
+name: A relative --at is where the person is, also when carrying from a base
+description: >
+  #1082: a relative --at path is resolved against the directory the command runs
+  in, whether or not changes are carried from the base branch's worktree. Up to
+  v1.28.3 daft went into that worktree to stash, and resolved it from there.
+
+repos:
+  - name: test-repo
+    use_fixture: standard-remote
+
+steps:
+  - name: Clone, check out develop, and give it changes to carry
+    run: |
+      set -euo pipefail
+      git-worktree-clone --layout contained $REMOTE_TEST_REPO
+      cd $WORK_DIR/test-repo/main
+      git-worktree-checkout develop
+      echo "develop changes" > $WORK_DIR/test-repo/develop/develop_file.txt
+      mkdir -p $WORK_DIR/test-repo/main/sub
+    expect:
+      exit_code: 0
+
+  - name: Start from develop, from a subdirectory of main, at a relative path
+    run: daft start feature/rel develop --at ../../rel
+    cwd: "$WORK_DIR/test-repo/main/sub"
+    expect:
+      exit_code: 0
+      is_git_worktree:
+        - dir: "$WORK_DIR/test-repo/rel"
+          branch: feature/rel
+      file_contains:
+        - path: "$WORK_DIR/test-repo/rel/develop_file.txt"
+          content: "develop changes"
+      files_not_exist:
+        - "$WORK_DIR/test-repo/develop/develop_file.txt"
+        - "$WORK_DIR/rel"

@@ -1,0 +1,133 @@
+name: A carry that can't be applied leaves the source as it was
+description: >
+  #1082: a move used to drop its stash whether or not git had applied it, say
+  "preserved" and exit 0. The source is cleared last now, so after a refused or
+  a conflicting apply, in move and copy mode, with one target and with several,
+  it is exactly as it was. The stash list is untouched, carry exits 1 and writes
+  the cd target, and the message says what a target may hold.
+
+repos:
+  - name: test-repo
+    use_fixture: standard-remote
+
+steps:
+  - name: A worktree to carry from, and two to carry to
+    run: |
+      set -euo pipefail
+      git-worktree-clone --layout contained $REMOTE_TEST_REPO
+      cd $WORK_DIR/test-repo/main
+      git-worktree-checkout develop
+      git-worktree-checkout feature/test-feature
+      cat > $WORK_DIR/reset <<RESET
+      git stash clear
+      for w in main develop feature/test-feature; do
+        git -C $WORK_DIR/test-repo/\$w reset -q --hard
+        git -C $WORK_DIR/test-repo/\$w clean -qfd
+      done
+      echo older > main.py && git stash push -q -m OLDER
+      echo MY-WORK > main.py; echo new > mine.txt; echo st > staged.txt; git add staged.txt
+      RESET
+      cat > $WORK_DIR/whole <<WHOLE
+      [ "\$(cat main.py mine.txt staged.txt | tr '\n' ' ')" = "MY-WORK new st " ]
+      [ "\$(git diff --cached --name-only)" = staged.txt ]
+      [ "\$(git stash list --format=%gs)" = "On main: OLDER" ]
+      WHOLE
+    expect:
+      exit_code: 0
+
+  - name: Move, refused by the target's own edit
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      echo target-edit > ../develop/main.py
+      rc=0; DAFT_CD_FILE=$WORK_DIR/cd daft carry develop || rc=$?
+      [ $rc -eq 1 ]
+      . $WORK_DIR/whole
+      [ "$(cat ../develop/main.py)" = target-edit ]
+      [ "$(cd "$(cat $WORK_DIR/cd)" && pwd -P)" = "$(pwd -P)" ]
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "The source still has all the changes."
+        - "may hold part of them"
+      output_not_contains:
+        - "stash pop"
+
+  - name: Move, refused halfway by an untracked file in the way
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      echo theirs > ../develop/mine.txt
+      rc=0; daft carry develop || rc=$?
+      [ $rc -eq 1 ]
+      . $WORK_DIR/whole
+      [ "$(cat ../develop/mine.txt)" = theirs ]
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "may hold part of them"
+
+  - name: Copy to several, one of them refusing
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      echo target-edit > ../develop/main.py
+      rc=0; daft carry develop feature/test-feature || rc=$?
+      [ $rc -eq 1 ]
+      . $WORK_DIR/whole
+      [ "$(cat ../feature/test-feature/main.py)" = MY-WORK ]
+      [ "$(cat ../develop/main.py)" = target-edit ]
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "1 success(es) and 1 failure(s)"
+
+  - name: Copy to one, refused
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      echo target-edit > ../develop/main.py
+      rc=0; daft carry --copy develop || rc=$?
+      [ $rc -eq 1 ]
+      . $WORK_DIR/whole
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+
+  - name: go --carry that conflicts warns, and leaves the source as it was
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      git branch clashing develop
+      git -C ../develop checkout -q --detach
+      git worktree add -q ../tmp clashing
+      echo clash > ../tmp/main.py && git -C ../tmp commit -qam clash
+      git worktree remove --force ../tmp
+      daft go --carry clashing
+      . $WORK_DIR/whole
+      grep -q '<<<<<<<' ../clashing/main.py
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "could not be applied cleanly, and are still in"
+        - "may hold part of them"
+
+  - name: Move and copy, conflicting with the target's commit
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      echo committed > ../develop/main.py && git -C ../develop commit -qam "conflicting commit"
+      for mode in "" --copy; do
+        git -C ../develop reset -q --hard && git -C ../develop clean -qfd
+        rc=0; daft carry $mode develop || rc=$?
+        [ $rc -eq 1 ]
+        . $WORK_DIR/whole
+        grep -q '<<<<<<<' ../develop/main.py
+      done
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0

@@ -1,0 +1,148 @@
+name: What the changes don't hold stays where it is
+description: >
+  #1082: HEAD has a file or a link, its deletion is carried, and something else
+  stands in its place: an ignored directory, a repository, a submodule, a linked
+  worktree, or a file that came back after the snapshot. A checkout takes all of
+  these away. The carry applies, leaves the source alone, says what is in the
+  way, and daft carry exits 1. A rename of the case alone is undone.
+
+repos:
+  - name: test-repo
+    use_fixture: standard-remote
+
+steps:
+  - name: HEAD has files and links, and other things take their places
+    run: |
+      set -euo pipefail
+      git-worktree-clone --layout contained $REMOTE_TEST_REPO
+      cd $WORK_DIR/test-repo/main
+      echo file > way && ln -s main.py link && mkdir dir && echo in > dir/in && echo Case > Case
+      echo /ignored > .gitignore && ln -s main.py ignored && mkdir dist && echo app > dist/app.log && echo '*.log' >> .gitignore
+      git add -A && git add -f ignored dist && git commit -qm "more kinds"
+      git worktree add -q -b target $WORK_DIR/target
+      cat > $WORK_DIR/reset <<'RESET'
+      cd $WORK_DIR/test-repo/main
+      git worktree remove --force way 2>/dev/null || true
+      for p in way link ignored dir dist sub; do [ ! -e $p ] && [ ! -L $p ] || mv $p $WORK_DIR/old-$RANDOM$RANDOM$RANDOM; done
+      git reset -q --hard && git clean -qfd
+      git -C $WORK_DIR/target reset -q --hard main && git -C $WORK_DIR/target clean -qfd
+      echo MY-WORK > main.py
+      RESET
+      cat > $WORK_DIR/states <<'STATES'
+      mine() { git init -q "$1"; echo KEEP > "$1/w"; git -C "$1" add w; git -C "$1" commit -qm mine; echo KEEP > "$1/u"; }
+      ignored_directory() { git rm -q ignored; mkdir ignored; echo KEEP > ignored/x; kept=ignored/x; }
+      ignored_repository() { git rm -q ignored; mine ignored; kept=ignored/u; }
+      staged_repository() { git rm -q way; mine way; git -c advice.addEmbeddedRepo=false add way; kept=way/u; }
+      staged_over_a_link() { git rm -q link; mine link; git -c advice.addEmbeddedRepo=false add link; kept=link/u; }
+      untracked_repository() { git rm -q way; mine way; kept=way/u; }
+      repository_for_a_directory() { git rm -q -r dir; mine dir; kept=dir/u; }
+      linked_worktree() { git rm -q way; git worktree add -q --detach way; echo KEEP > way/own; kept=way/own; }
+      STATES
+    expect:
+      exit_code: 0
+
+  - name: carry leaves each where it is, says so, and exits 1
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/states
+      for state in ignored_directory ignored_repository staged_repository staged_over_a_link untracked_repository repository_for_a_directory linked_worktree; do
+        . $WORK_DIR/reset
+        $state
+        before=$(git status --porcelain)
+        rc=0; daft carry target > $WORK_DIR/out 2>&1 || rc=$?
+        echo "$state: exit $rc"
+        [ $rc -eq 1 ]
+        [ "$(cat $kept)" = KEEP ]
+        [ "$(cat main.py $WORK_DIR/target/main.py | tr '\n' ' ')" = "MY-WORK MY-WORK " ]
+        [ "$(git status --porcelain)" = "$before" ]
+        grep -q "The source was not touched, so this was a copy" $WORK_DIR/out
+      done
+    expect:
+      exit_code: 0
+
+  - name: start, go and --fork leave them too, warn, and keep exit 0
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/states
+      n=0
+      for state in ignored_directory staged_repository; do
+        for cmd in "start s-$state" "go --carry" "start --fork --carry"; do
+          . $WORK_DIR/reset
+          $state
+          n=$((n + 1))
+          [ "$cmd" != "go --carry" ] || { git branch g-$n; cmd="go --carry g-$n"; }
+          daft $cmd --at $WORK_DIR/at$n > $WORK_DIR/out 2>&1
+          [ "$(cat $kept)" = KEEP ]
+          [ "$(cat $WORK_DIR/at$n/main.py)" = MY-WORK ]
+          grep -q "The source was not touched, so this was a copy" $WORK_DIR/out
+        done
+      done
+    expect:
+      exit_code: 0
+
+  - name: A submodule that takes a file's place keeps what is unsaved in it
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      git rm -q way
+      git -c protocol.file.allow=always submodule add -q $REMOTE_TEST_REPO way
+      echo KEEP > way/unsaved
+      rc=0; daft carry target > $WORK_DIR/out 2>&1 || rc=$?
+      [ $rc -eq 1 ]
+      [ "$(cat way/unsaved)" = KEEP ]
+      grep -q "Changes inside 'way' can't be carried, and stayed behind." $WORK_DIR/out
+    expect:
+      exit_code: 0
+
+  - name: A deleted file that comes back, ignored or not, isn't overwritten
+    run: |
+      set -euo pipefail
+      mkdir -p $WORK_DIR/shim
+      real=$(command -v git)
+      cat > $WORK_DIR/shim/git <<SHIM
+      #!/bin/bash
+      args="\$*"
+      back() { case "\$args" in *"\$ON"*) mkdir $WORK_DIR/acted 2>/dev/null && { mkdir -p $WORK_DIR/test-repo/main/dist; echo LATE > $WORK_DIR/test-repo/main/dist/app.log; } ;; esac; }
+      [ "\$WHEN" = before ] && back
+      "$real" "\$@"; rc=\$?
+      [ "\$WHEN" = after ] && back
+      exit \$rc
+      SHIM
+      chmod +x $WORK_DIR/shim/git
+      for when in "after stash create" "after stash apply" "before --dry-run" "before checkout-index -z"; do
+        . $WORK_DIR/reset
+        [ ! -d $WORK_DIR/acted ] || rmdir $WORK_DIR/acted
+        mv dist $WORK_DIR/old-$RANDOM$RANDOM$RANDOM
+        rc=0; WHEN=${when%% *} ON=${when#* } PATH="$WORK_DIR/shim:$PATH" daft carry target > $WORK_DIR/out 2>&1 || rc=$?
+        echo "$when: exit $rc"
+        [ -d $WORK_DIR/acted ]
+        [ $rc -eq 1 ]
+        [ "$(cat dist/app.log)" = LATE ]
+      done
+    expect:
+      exit_code: 0
+
+  - name: A rename of the case alone, edited or not, is carried as ever
+    run: |
+      set -euo pipefail
+      for content in Case EDITED; do
+        . $WORK_DIR/reset
+        git mv Case case && echo $content > case
+        daft carry target
+        [ -z "$(git status --porcelain)" ]
+        [ "$(cat Case)" = Case ]
+        ls | grep -qx Case
+      done
+    expect:
+      exit_code: 0
+
+  - name: A staged file that was deleted afterwards is not taken for an edit
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      echo new > n.txt && git add n.txt && rm n.txt
+      daft carry target
+      [ -z "$(git status --porcelain)" ]
+      [ "$(cat $WORK_DIR/target/n.txt)" = new ]
+    expect:
+      exit_code: 0

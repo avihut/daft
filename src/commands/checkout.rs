@@ -800,8 +800,8 @@ fn decode_fork_grammar(args: &StartArgs) -> Result<(Option<String>, u32)> {
     }
     if args.carry && count > 1 {
         anyhow::bail!(
-            "--carry cannot fan out across -n {count} forks: a stash is consumed by the \
-             first pop (fork once with --carry, or drop --carry)"
+            "--carry cannot fan out across -n {count} forks: the changes move to the \
+             first one (fork once with --carry, or drop --carry)"
         );
     }
     Ok((args.first.clone(), count))
@@ -896,8 +896,8 @@ fn run_start_fork(args: StartArgs, base: Option<String>, count: u32) -> Result<(
             kind: crate::store::models::WorktreeKind::Fork,
             path_preclaimed: true,
             carry: args.carry,
-            // Ambient carry cannot fan out (a stash is consumed by the first
-            // pop); the explicit --carry × -n combination bailed at decode.
+            // Ambient carry cannot fan out (the changes move to the first
+            // fork); the explicit --carry × -n combination bailed at decode.
             no_carry: args.no_carry || count > 1,
             checkout_carry: settings.checkout_carry,
             copy_enabled: settings.copy_enabled,

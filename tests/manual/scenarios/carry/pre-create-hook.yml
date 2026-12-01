@@ -1,0 +1,99 @@
+name: A pre-create hook sees the changes, and an abort leaves them
+description: >
+  #1082: go, start and --fork used to stash the changes before the pre-create
+  hook ran; a hook that aborted left them in the stash and nothing said so. The
+  hook now runs while the source still has them, and what it edits is carried.
+
+repos:
+  - name: test-repo
+    default_branch: main
+    branches:
+      - name: main
+        files:
+          - path: README.md
+            content: "# Hook test"
+          - path: main.py
+            content: "print('one')"
+        commits:
+          - message: "Initial commit"
+      - name: parked
+        from: main
+    daft_yml: |
+      hooks:
+        worktree-pre-create:
+          jobs:
+            - name: gate
+              run: cd "$DAFT_SOURCE_WORKTREE" && cat main.py mine.txt > "$SAW" && if [ -n "$HOOK_EDITS" ]; then echo hook > hook.txt; fi && [ -z "$HOOK_FAILS" ]
+
+steps:
+  - name: A trusted clone with an older stash
+    run: |
+      set -euo pipefail
+      git-worktree-clone --layout contained $REMOTE_TEST_REPO
+      cd $WORK_DIR/test-repo/main
+      daft hooks trust --force
+      cat > $WORK_DIR/reset <<RESET
+      git stash clear
+      git reset -q --hard && git clean -qfd
+      echo older > main.py && git stash push -q -m OLDER
+      echo MY-WORK > main.py && echo new > mine.txt && echo st > staged.txt && git add staged.txt
+      export SAW=$WORK_DIR/saw; rm -f $WORK_DIR/saw
+      RESET
+      cat > $WORK_DIR/whole <<WHOLE
+      [ "\$(cat main.py mine.txt staged.txt | tr '\n' ' ')" = "MY-WORK new st " ]
+      [ "\$(git diff --cached --name-only)" = staged.txt ]
+      [ "\$(git stash list --format=%gs)" = "On main: OLDER" ]
+      [ "\$(tr '\n' ' ' < $WORK_DIR/saw)" = "MY-WORK new " ]
+      WHOLE
+    expect:
+      exit_code: 0
+
+  - name: daft go --carry, aborted
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      rc=0; HOOK_FAILS=1 daft go --carry parked || rc=$?
+      [ $rc -eq 1 ]
+      . $WORK_DIR/whole
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "worktree-pre-create hook failed"
+
+  - name: daft start, aborted
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      rc=0; HOOK_FAILS=1 daft start newb || rc=$?
+      [ $rc -eq 1 ]
+      . $WORK_DIR/whole
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "worktree-pre-create hook failed"
+
+  - name: daft start --fork --carry, aborted
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      rc=0; HOOK_FAILS=1 daft start --fork --carry || rc=$?
+      [ $rc -eq 1 ]
+      . $WORK_DIR/whole
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "worktree-pre-create hook failed"
+
+  - name: What the hook adds to the source is carried
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      HOOK_EDITS=1 daft start newb
+      [ "$(cat ../newb/main.py ../newb/mine.txt ../newb/hook.txt | tr '\n' ' ')" = "MY-WORK new hook " ]
+      [ -z "$(git status --porcelain)" ]
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0

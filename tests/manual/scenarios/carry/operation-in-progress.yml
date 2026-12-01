@@ -1,0 +1,80 @@
+name: A source in the middle of a merge is not cleared
+description: >
+  #1082: clearing a worktree in the middle of an operation leaves the operation
+  to be concluded without what was cleared. The changes are applied in the
+  target, the source keeps them too, and concluding the merge has both sides.
+
+repos:
+  - name: test-repo
+    use_fixture: standard-remote
+
+steps:
+  - name: A merge that stopped before its commit
+    run: |
+      set -euo pipefail
+      git-worktree-clone --layout contained $REMOTE_TEST_REPO
+      cd $WORK_DIR/test-repo/main
+      git checkout -q -b side
+      echo side > side.txt && git add side.txt && git commit -qm side
+      git checkout -q main
+      git-worktree-checkout develop
+      git merge -q --no-commit --no-ff side || true
+      [ -e "$(git rev-parse --git-path MERGE_HEAD)" ]
+    expect:
+      exit_code: 0
+
+  - name: carry applies, keeps the source, and exits 1
+    run: |
+      set -euo pipefail
+      rc=0; daft carry develop || rc=$?
+      [ $rc -eq 1 ]
+      [ "$(cat side.txt)" = side ]
+      [ "$(cat ../develop/side.txt)" = side ]
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "The source was not touched, so this was a copy: it is"
+
+  - name: go --carry and --fork --carry warn, and keep exit 0
+    run: |
+      set -euo pipefail
+      for cmd in "go --carry feature/test-feature" "start --fork --carry --at $WORK_DIR/fork"; do
+        daft $cmd > $WORK_DIR/out 2>&1
+        grep -q "The source was not touched, so this was a copy: it is" $WORK_DIR/out
+        [ "$(cat side.txt)" = side ]
+      done
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+
+  - name: Concluding the merge has both sides
+    run: |
+      set -euo pipefail
+      git commit -qm merged
+      [ "$(git show HEAD:side.txt)" = side ]
+      [ "$(git rev-list --parents -1 HEAD | wc -w | tr -d ' ')" = 3 ]
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+
+  - name: A rebase that stopped on a resolved conflict still has the commit
+    run: |
+      set -euo pipefail
+      git checkout -q -b topic
+      echo topic > main.py && git commit -qam topic
+      git checkout -q main
+      echo main > main.py && git commit -qam main-change
+      git -C ../develop reset -q --hard main && git -C ../develop clean -qfd
+      git checkout -q topic
+      git rebase -q main || true
+      echo resolved > main.py && git add main.py
+      rc=0; daft carry develop > $WORK_DIR/out 2>&1 || rc=$?
+      [ $rc -eq 1 ]
+      grep -q "The source was not touched, so this was a copy: it is rebasing" $WORK_DIR/out
+      GIT_EDITOR=true git rebase --continue
+      [ "$(git log -1 --format=%s)" = topic ]
+      [ "$(git show HEAD:main.py)" = resolved ]
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
