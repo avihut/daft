@@ -486,6 +486,7 @@ fn table_sheet(state: &TuiState, width: u16, final_frame: bool) -> Sheet {
             row =
                 row.style(Style::default().bg(Color::Indexed(crate::styles::CURRENT_ROW_BG_INDEX)));
         }
+        let first_line = sheet.body.len();
         sheet.body.push(if is_pruned {
             SheetLine::Overlaid(
                 row,
@@ -535,6 +536,12 @@ fn table_sheet(state: &TuiState, width: u16, final_frame: bool) -> Sheet {
                     }
                 }
             }
+        }
+
+        // Follow the rows being worked on. Phase-less screens have none.
+        if matches!(wt.status, WorktreeStatus::Active(_)) && !state.phases.is_empty() {
+            let start = sheet.follow.map_or(first_line, |range| range.start);
+            sheet.follow = Some(start..sheet.body.len());
         }
     }
 

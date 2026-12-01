@@ -1,14 +1,16 @@
 use super::render;
 use super::state::TuiState;
-use super::window::{Sheet, paint};
-use crate::core::worktree::sync_dag::DagEvent;
+use super::window::{Scroll, Sheet, paint};
+use crate::core::worktree::sync_dag::{DagEvent, TaskStatus};
+use crate::git::cancel::CancelFlag;
 use crate::output::deferred_warn::{self, LiveRegionGuard};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Terminal, TerminalOptions, Viewport,
     backend::{Backend, ClearType, CrosstermBackend},
+    layout::Size,
 };
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -45,6 +47,13 @@ pub trait LiveScreen {
 
     /// Whether the run ended via `mark_cancelled`.
     fn is_cancelled(&self) -> bool;
+
+    /// Whether `event` still counts once the run is cancelled: the report of
+    /// a step that did finish. Whatever else a producer says by then is the
+    /// cancel talking, not the outcome of the rows it names.
+    fn counts_after_cancel(_event: &Self::Event) -> bool {
+        false
+    }
 
     /// Advance animations. Called at the driver's tick rate with the elapsed
     /// time since the render loop started.
@@ -83,6 +92,8 @@ struct Region<F, B: Backend> {
     backend: F,
     terminal: Terminal<B>,
     height: u16,
+    /// The terminal's size when the region was opened.
+    size: Size,
 }
 
 impl<F: Fn() -> B, B: Backend> Region<F, B> {
@@ -94,6 +105,7 @@ impl<F: Fn() -> B, B: Backend> Region<F, B> {
             backend,
             terminal,
             height,
+            size,
         };
         // Whatever was drawn below the cursor would show through the blanks.
         region.clear()?;
@@ -110,12 +122,21 @@ impl<F: Fn() -> B, B: Backend> Region<F, B> {
         )
     }
 
+    /// Open the region again, `height` lines from `top`. Failing is not fatal:
+    /// the region that is open stays, and shows what fits.
+    fn reopen(&mut self, top: u16, height: u16, size: Size) -> Result<(), B::Error> {
+        self.terminal.set_cursor_position((0, top))?;
+        self.terminal = Self::viewport(&self.backend, height.min(size.height))?;
+        self.clear()
+    }
+
     /// Erase the region, and everything below it, and leave the cursor on its
     /// first line. One line at a time: tmux answers an erase that starts at
     /// the top of the screen by moving the screen into its scrollback.
     fn clear(&mut self) -> Result<(), B::Error> {
+        let bottom = self.terminal.size()?.height;
         let top = self.terminal.get_frame().area().y;
-        for y in (top..self.terminal.size()?.height).rev() {
+        for y in (top.min(bottom.saturating_sub(1))..bottom).rev() {
             self.terminal.set_cursor_position((0, y))?;
             self.terminal
                 .backend_mut()
@@ -124,22 +145,49 @@ impl<F: Fn() -> B, B: Backend> Region<F, B> {
         Ok(())
     }
 
-    fn draw(&mut self, screen: &impl LiveScreen) -> Result<(), B::Error> {
-        self.terminal.autoresize()?;
+    /// Draw one frame. `may_reopen` is false while something else is reading
+    /// the terminal: reopening asks it where the cursor is, and so does
+    /// ratatui when the size changed.
+    fn draw(
+        &mut self,
+        screen: &impl LiveScreen,
+        scroll: &mut Scroll,
+        may_reopen: bool,
+    ) -> Result<(), B::Error> {
         let size = self.terminal.size()?;
-        let sheet = screen.sheet(size.width, false);
-        let wanted = sheet.height().min(size.height);
-        if wanted > self.height {
-            self.clear()?;
-            self.height = wanted.max(self.height + GROW_STEP).min(size.height);
-            self.terminal = Self::viewport(&self.backend, self.height)?;
-            self.clear()?;
+        if size != self.size {
+            if !may_reopen {
+                return Ok(());
+            }
+            // Wherever the terminal moved things, it kept the cursor on its
+            // line, and the cursor is parked on the region's first one.
+            if let Ok(cursor) = self.terminal.get_cursor_position() {
+                let _ = self.reopen(cursor.y, self.height, size);
+            }
+            self.size = size;
         }
-        self.terminal.draw(|frame| {
-            let area = frame.area();
-            paint(&sheet.lines(), &sheet.widths, area, frame.buffer_mut());
-        })?;
-        Ok(())
+        let mut sheet = screen.sheet(size.width, false);
+        let wanted = sheet.height().min(size.height);
+        if wanted > self.height && may_reopen {
+            let top = self.terminal.get_frame().area().y;
+            self.height = wanted.max(self.height + GROW_STEP).min(size.height);
+            let _ = self.reopen(top, self.height, size);
+        }
+        let widths = std::mem::take(&mut sheet.widths);
+        let height = self.terminal.get_frame().area().height;
+        let lines = scroll.fit(sheet, size.width, height);
+        let lines: Vec<_> = lines.iter().collect();
+        // Not `Terminal::draw`: it looks at the size again, and its answer to
+        // a new one is an erase that tmux moves into its scrollback. The frame
+        // goes out in one write that ends with the cursor parked, so that a
+        // resize never finds it elsewhere.
+        self.terminal.hide_cursor()?;
+        let mut frame = self.terminal.get_frame();
+        let area = frame.area();
+        paint(&lines, &widths, area, frame.buffer_mut());
+        self.terminal.flush()?;
+        self.terminal.swap_buffers();
+        self.terminal.set_cursor_position(area.as_position())
     }
 
     /// Replace the region with the whole table, as ordinary lines.
@@ -147,7 +195,6 @@ impl<F: Fn() -> B, B: Backend> Region<F, B> {
     where
         B::Error: Send + Sync + 'static,
     {
-        self.terminal.autoresize()?;
         let width = self.terminal.size()?.width;
         self.clear()?;
         self.terminal.show_cursor()?;
@@ -182,6 +229,11 @@ pub struct TuiRenderer<S: LiveScreen> {
     /// [`EscOutcome::Abandoned`]. Distinct from `cancel_signal`: it stops the
     /// producer's slow decoration (the size walk) and leaves the rest running.
     pub(crate) abandon_signal: Option<Arc<AtomicBool>>,
+    /// Cancelled along with the run (see [`Self::with_interrupt`]).
+    interrupt: Option<Arc<CancelFlag>>,
+    /// Set while something else reads the terminal's input.
+    keys_paused: Arc<AtomicBool>,
+    scroll: Scroll,
 }
 
 impl<S: LiveScreen> TuiRenderer<S> {
@@ -191,7 +243,25 @@ impl<S: LiveScreen> TuiRenderer<S> {
             receiver,
             cancel_signal: None,
             abandon_signal: None,
+            interrupt: None,
+            keys_paused: Arc::default(),
+            scroll: Scroll::default(),
         }
+    }
+
+    /// For a caller that doesn't hold raw mode: the flag its SIGINT handler
+    /// cancels, whether keys reach this run at all, and the flag that is set
+    /// while a prompt or an interactive hook is the one reading them.
+    pub fn with_interrupt(
+        mut self,
+        interrupt: Arc<CancelFlag>,
+        has_keys: bool,
+        keys_paused: Arc<AtomicBool>,
+    ) -> Self {
+        self.interrupt = Some(interrupt);
+        self.scroll.keys = has_keys;
+        self.keys_paused = keys_paused;
+        self
     }
 
     /// Attach a cancel signal shared with an upstream producer (typically the
@@ -214,7 +284,7 @@ impl<S: LiveScreen> TuiRenderer<S> {
     /// Returns the final screen state for post-render summary.
     pub fn run(self) -> anyhow::Result<S> {
         self.run_on(
-            || CrosstermBackend::new(io::stderr()),
+            || CrosstermBackend::new(BufWriter::with_capacity(1 << 16, io::stderr())),
             next_event,
             &mut io::stderr(),
         )
@@ -246,45 +316,55 @@ impl<S: LiveScreen> TuiRenderer<S> {
         let tick_rate = Duration::from_millis(80);
         let mut last_tick = Instant::now();
 
+        let (signal, interrupt) = (self.cancel_signal.clone(), self.interrupt.clone());
+        let cancelled = || {
+            let by_signal = signal.as_ref().is_some_and(|s| s.load(Ordering::Relaxed));
+            by_signal || interrupt.as_ref().is_some_and(|i| i.is_cancelled())
+        };
+
         'run: loop {
             // Honor an externally-set cancel signal (e.g. flipped by a sibling
             // thread or a SIGINT handler) before we draw, so we exit promptly
             // and the printed table shows the cancelled state.
-            if let Some(sig) = &self.cancel_signal
-                && sig.load(Ordering::Relaxed)
-            {
-                self.state.mark_cancelled();
-                break;
+            let stop = cancelled();
+            let keys_paused = self.keys_paused.load(Ordering::SeqCst);
+            if !stop {
+                region.draw(&self.state, &mut self.scroll, !keys_paused)?;
             }
-
-            region.draw(&self.state)?;
 
             // Process all pending events.
             loop {
                 match self.receiver.try_recv() {
+                    Ok(event) if cancelled() && !S::counts_after_cancel(&event) => {}
                     Ok(event) => {
                         self.state.apply_event(&event);
                         if self.state.is_complete() {
                             break 'run;
                         }
                     }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => break 'run,
+                    Err(mpsc::TryRecvError::Disconnected) if !cancelled() => break 'run,
+                    Err(_) => break,
                 }
             }
+            if stop {
+                self.state.mark_cancelled();
+                break;
+            }
 
-            // Poll for keyboard events (Ctrl-C). Non-blocking. If a Ctrl-C
-            // is observed, flip the optional cancel signal so the producer
-            // exits cooperatively, and mark the screen cancelled.
+            // Drain the keyboard. Non-blocking. If a Ctrl-C is observed, flip
+            // the optional cancel signal so the producer exits cooperatively,
+            // and mark the screen cancelled.
             // Press only. Windows and the kitty protocol also report `Release`
             // (and `Repeat` for a held key), which would hand `on_escape` two
             // events for one keypress — the two-stage Esc would collapse into
             // one and exit while the essential cells were still landing.
             // Ctrl-C is idempotent and doesn't care, but the guard is cheaper
             // to reason about applied to the whole arm.
-            if let Some(Event::Key(key)) = next_event()
-                && key.kind == KeyEventKind::Press
-            {
+            while !keys_paused && let Some(event) = next_event() {
+                let Event::Key(key) = event else { continue };
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
                 let ctrl_c =
                     key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
                 // Esc asks the screen what it means here; Ctrl-C never does.
@@ -301,9 +381,15 @@ impl<S: LiveScreen> TuiRenderer<S> {
                     if let Some(sig) = &self.cancel_signal {
                         sig.store(true, Ordering::Relaxed);
                     }
+                    // Asking the terminal where the cursor is takes raw mode
+                    // for a moment, so a Ctrl-C can arrive as a key here too.
+                    if let Some(interrupt) = &self.interrupt {
+                        interrupt.soft_escalate_once();
+                    }
                     self.state.mark_cancelled();
-                    break;
+                    break 'run;
                 }
+                self.scroll.key(key.code);
             }
 
             // Tick spinner animation.
@@ -346,6 +432,16 @@ impl LiveScreen for TuiState {
 
     fn is_cancelled(&self) -> bool {
         self.live.cancelled
+    }
+
+    fn counts_after_cancel(event: &DagEvent) -> bool {
+        matches!(
+            event,
+            DagEvent::TaskCompleted {
+                status: TaskStatus::Succeeded,
+                ..
+            }
+        )
     }
 
     fn on_tick(&mut self, render_start_elapsed: Duration) {
@@ -735,15 +831,23 @@ mod tests {
     fn the_region_grows_for_rows_that_arrive_mid_run() {
         let screen = Screen::new(60, 30);
         let region_rows = |screen: &Screen| printed_names(&screen.text()).len();
+        let mut scroll = Scroll::default();
         let mut region = Region::open(|| screen.clone(), &table(vec![], 5, 0)).unwrap();
-        region.draw(&table(vec![], 5, 0)).unwrap();
+        region
+            .draw(&table(vec![], 5, 0), &mut scroll, true)
+            .unwrap();
         assert_eq!(region_rows(&screen), 5);
-        region.draw(&table(vec![], 20, 0)).unwrap();
+        region
+            .draw(&table(vec![], 20, 0), &mut scroll, true)
+            .unwrap();
         assert_eq!(region_rows(&screen), 20);
         // Past the terminal it stops growing and shows what fits.
-        region.draw(&table(vec![], 90, 0)).unwrap();
+        region
+            .draw(&table(vec![], 90, 0), &mut scroll, true)
+            .unwrap();
         assert_eq!(region.height, 30);
-        assert_eq!(region_rows(&screen), 29, "all but the column header");
+        // All but the column header, the marker and the size total's two lines.
+        assert_eq!(region_rows(&screen), 26);
     }
 
     /// A cold forge cache: the PR rows land after the table is on screen. They
@@ -898,5 +1002,340 @@ mod tests {
             Some(column),
             "{lines:?}"
         );
+    }
+
+    /// Drive `renderer` with one key per loop, and return the screen as it
+    /// was before each of them, and after the last.
+    fn frames(
+        renderer: TuiRenderer<TuiState>,
+        screen: &Screen,
+        keys: Vec<KeyCode>,
+    ) -> Vec<Vec<String>> {
+        let mut seen = Vec::new();
+        let mut keys = keys.into_iter();
+        let mut pressed = false;
+        let mut done = false;
+        renderer
+            .run_on(
+                || screen.clone(),
+                || {
+                    // One key, then let the loop draw.
+                    if std::mem::take(&mut pressed) {
+                        return None;
+                    }
+                    pressed = true;
+                    seen.push(screen.text());
+                    let key = keys.next().map(event::KeyEvent::from);
+                    let end = event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+                    assert!(!std::mem::replace(&mut done, key.is_none()), "kept running");
+                    Some(Event::Key(key.unwrap_or(end)))
+                },
+                &mut Vec::new(),
+            )
+            .unwrap();
+        seen
+    }
+
+    #[test]
+    fn keys_scroll_the_running_table_under_its_header() {
+        let screen = Screen::new(60, 10);
+        let (_tx, rx) = mpsc::channel();
+        let keys = vec![KeyCode::Char('j'), KeyCode::PageDown, KeyCode::Char('G')];
+        let seen = frames(TuiRenderer::new(table(vec![], 41, 0), rx), &screen, keys);
+        let first = |frame: &[String]| printed_names(frame)[0].clone();
+        // Header, 6 rows, marker, and the size total's two lines.
+        let firsts: Vec<String> = seen.iter().map(|frame| first(frame)).collect();
+        assert_eq!(firsts, ["w01", "w02", "w08", "w36"]);
+        for frame in &seen {
+            assert!(frame[0].starts_with("Name"), "{frame:?}");
+            assert!(frame[7].contains("j/k scroll"), "{frame:?}");
+        }
+    }
+
+    #[test]
+    fn a_phased_run_follows_the_row_it_is_working_on() {
+        use crate::output::tui::WorktreeStatus;
+
+        let run = |phases: Vec<OperationPhase>| {
+            let screen = Screen::new(60, 10);
+            let mut state = table(phases, 41, 0);
+            state.live.rows[29].status = WorktreeStatus::Active("updating".into());
+            let (_tx, rx) = mpsc::channel();
+            let seen = frames(TuiRenderer::new(state, rx), &screen, vec![]);
+            printed_names(&seen[0])
+        };
+        assert!(run(vec![OperationPhase::Update]).contains(&"w30".to_string()));
+        // `daft list` has no phases and stays at the top.
+        assert!(!run(vec![]).contains(&"w30".to_string()));
+    }
+
+    #[test]
+    fn keys_are_left_alone_while_something_else_reads_them() {
+        let screen = Screen::new(60, 10);
+        let (tx, rx) = mpsc::channel();
+        // Ends on the second frame: one whole turn of the loop goes by first.
+        let state = Tripwire {
+            state: table(vec![OperationPhase::Update], 3, 0),
+            drawn: std::cell::Cell::new(0),
+            at: 2,
+            during_draw: || tx.send(DagEvent::AllDone).unwrap(),
+        };
+        let paused = Arc::new(AtomicBool::new(true));
+        TuiRenderer::new(state, rx)
+            .with_interrupt(Arc::new(CancelFlag::new()), true, paused)
+            .run_on(
+                || screen.clone(),
+                || panic!("read a key that belongs to a hook"),
+                &mut Vec::new(),
+            )
+            .unwrap();
+    }
+
+    /// After a Ctrl-C the executor resolves what it will not start, and says
+    /// so down the channel. Those rows never started, and must not be printed
+    /// as skipped or up to date.
+    #[test]
+    fn an_interrupted_run_prints_the_rows_that_never_started_as_waiting() {
+        use crate::core::worktree::sync_dag::{TaskMessage, TaskStatus};
+
+        let screen = Screen::new(60, 10);
+        let (tx, rx) = mpsc::channel();
+        let interrupt = Arc::new(CancelFlag::new());
+        let mut state = table(vec![OperationPhase::Prune], 2, 0);
+        state.live.rows[0].status = crate::output::tui::WorktreeStatus::Active("pruning".into());
+        // Interrupted from the loop's first look at the keyboard, the way a
+        // signal lands mid-frame.
+        let flag = Arc::clone(&interrupt);
+        let mut out = Vec::new();
+        TuiRenderer::new(state, rx)
+            .with_interrupt(interrupt, true, Arc::default())
+            .run_on(
+                || screen.clone(),
+                || {
+                    flag.soft_escalate_once();
+                    let _ = tx.send(DagEvent::TaskCompleted {
+                        phase: OperationPhase::Prune,
+                        branch_name: "w02".into(),
+                        status: TaskStatus::Cancelled,
+                        message: TaskMessage::Cancelled,
+                    });
+                    let _ = tx.send(DagEvent::AllDone);
+                    None
+                },
+                &mut out,
+            )
+            .unwrap();
+        let text = console::strip_ansi_codes(&String::from_utf8(out).unwrap()).into_owned();
+        assert!(text.contains("interrupted"), "{text}");
+        assert!(text.contains("waiting"), "{text}");
+        assert!(
+            !text.contains("up to date") && !text.contains("skipped"),
+            "{text}"
+        );
+    }
+
+    /// A screen that runs `during_draw` while its `at`-th frame is being drawn,
+    /// which is between the loop's check for a cancel and its look at the
+    /// channel.
+    struct Tripwire<F> {
+        state: TuiState,
+        drawn: std::cell::Cell<usize>,
+        at: usize,
+        during_draw: F,
+    }
+
+    impl<F: Fn()> LiveScreen for Tripwire<F> {
+        type Event = DagEvent;
+        fn sheet(&self, width: u16, final_frame: bool) -> Sheet {
+            // The first layout only sizes the region.
+            if self.drawn.get() == self.at {
+                (self.during_draw)();
+            }
+            self.drawn.set(self.drawn.get() + 1);
+            self.state.sheet(width, final_frame)
+        }
+        fn apply_event(&mut self, event: &DagEvent) {
+            self.state.apply_event(event);
+        }
+        fn is_complete(&self) -> bool {
+            self.state.is_complete()
+        }
+        fn mark_cancelled(&mut self) {
+            LiveScreen::mark_cancelled(&mut self.state);
+        }
+        fn is_cancelled(&self) -> bool {
+            self.state.live.cancelled
+        }
+        fn on_tick(&mut self, elapsed: Duration) {
+            LiveScreen::on_tick(&mut self.state, elapsed);
+        }
+    }
+
+    /// A removal that finished as the Ctrl-C landed is reported as what it
+    /// is, not as interrupted: its report may still be queued.
+    #[test]
+    fn an_interrupted_run_keeps_the_outcomes_that_were_already_in() {
+        use crate::core::worktree::sync_dag::{TaskMessage, TaskStatus};
+
+        let screen = Screen::new(60, 10);
+        let (tx, rx) = mpsc::channel();
+        let interrupt = Arc::new(CancelFlag::new());
+        let mut state = table(vec![OperationPhase::Prune], 2, 0);
+        for row in &mut state.live.rows {
+            row.status = crate::output::tui::WorktreeStatus::Active("pruning".into());
+        }
+        let completed = |name: &str, status, message| DagEvent::TaskCompleted {
+            phase: OperationPhase::Prune,
+            branch_name: name.into(),
+            status,
+            message,
+        };
+        tx.send(completed(
+            "w01",
+            TaskStatus::Succeeded,
+            TaskMessage::Removed,
+        ))
+        .unwrap();
+        let killed = TaskMessage::Failed("killed".into());
+        tx.send(completed("w02", TaskStatus::Failed, killed))
+            .unwrap();
+        interrupt.soft_escalate_once();
+        // The producer is gone, which would otherwise read as a run that ended.
+        drop(tx);
+        let mut out = Vec::new();
+        let state = TuiRenderer::new(state, rx)
+            .with_interrupt(interrupt, true, Arc::default())
+            .run_on(|| screen.clone(), || None, &mut out)
+            .unwrap();
+        assert!(state.is_cancelled());
+        let text = console::strip_ansi_codes(&String::from_utf8(out).unwrap()).into_owned();
+        let row = |name: &str| text.lines().find(|l| l.contains(name)).unwrap().to_string();
+        assert!(row("w01").contains("pruned"), "{text}");
+        assert!(row("w02").contains("interrupted"), "{text}");
+    }
+
+    /// The same when the interrupt lands mid-frame, with the executor's
+    /// answer already queued by the time the loop reads the channel.
+    #[test]
+    fn events_sent_after_an_interrupt_are_not_applied() {
+        let (tx, rx) = mpsc::channel();
+        let interrupt = Arc::new(CancelFlag::new());
+        let flag = Arc::clone(&interrupt);
+        let screen = Screen::new(60, 10);
+        let state = Tripwire {
+            state: table(vec![OperationPhase::Prune], 2, 0),
+            drawn: std::cell::Cell::new(0),
+            at: 1,
+            during_draw: || {
+                flag.soft_escalate_once();
+                tx.send(DagEvent::AllDone).unwrap();
+            },
+        };
+        let mut out = Vec::new();
+        TuiRenderer::new(state, rx)
+            .with_interrupt(interrupt, true, Arc::default())
+            .run_on(|| screen.clone(), || None, &mut out)
+            .unwrap();
+        let text = console::strip_ansi_codes(&String::from_utf8(out).unwrap()).into_owned();
+        assert!(
+            text.contains("waiting") && !text.contains("up to date"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_resize_mid_run_leaves_one_table_and_nothing_in_scrollback() {
+        for (width, height) in [(60, 8), (60, 30), (40, 12), (90, 12), (60, 50)] {
+            let screen = Screen::new(60, 12);
+            let state = table(vec![], 41, 0);
+            let mut scroll = Scroll::default();
+            let mut region = Region::open(|| screen.clone(), &state).unwrap();
+            region.draw(&state, &mut scroll, true).unwrap();
+            screen.0.borrow_mut().resize(width, height);
+            for _ in 0..2 {
+                region.draw(&state, &mut scroll, true).unwrap();
+            }
+            let text = screen.text();
+            let names = printed_names(&text);
+            let headers = text.iter().filter(|l| l.starts_with("Name")).count();
+            assert_eq!(headers, 1, "{width}x{height}: {text:?}");
+            let shown = usize::from(height).saturating_sub(4).min(41);
+            assert_eq!(names, self::names(41)[..shown], "{width}x{height}");
+            assert_eq!(
+                screen.scrollback(),
+                Vec::<String>::new(),
+                "{width}x{height}"
+            );
+        }
+    }
+
+    /// What was printed doesn't depend on where the terminal says the cursor
+    /// is: a resize can move it between the last frame and the print.
+    #[test]
+    fn the_print_ignores_where_the_cursor_is() {
+        let screen = Screen::new(60, 10);
+        let state = table(vec![], 41, 0);
+        let mut region = Region::open(|| screen.clone(), &state).unwrap();
+        region.draw(&state, &mut Scroll::default(), true).unwrap();
+        screen.0.borrow_mut().set_cursor_position((30, 7)).unwrap();
+        screen.0.borrow_mut().resize(50, 6);
+        let mut out = Vec::new();
+        region.close(&state, &mut out).unwrap();
+        let text = console::strip_ansi_codes(&String::from_utf8(out).unwrap()).into_owned();
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        assert_eq!(printed_names(&lines), names(41));
+        assert_eq!(screen.0.borrow().cursor_position(), Position::ORIGIN);
+        assert!(screen.text().iter().all(String::is_empty));
+
+        // Lower down the screen, the print starts where the region was drawn.
+        let screen = Screen::new(60, 20);
+        let state = table(vec![], 3, 0);
+        screen.0.borrow_mut().set_cursor_position((0, 4)).unwrap();
+        let mut region = Region::open(|| screen.clone(), &state).unwrap();
+        region.draw(&state, &mut Scroll::default(), true).unwrap();
+        screen.0.borrow_mut().set_cursor_position((0, 1)).unwrap();
+        screen.0.borrow_mut().resize(50, 20);
+        region.close(&state, &mut Vec::new()).unwrap();
+        let cursor = screen.0.borrow().cursor_position();
+        assert_eq!(cursor, Position::new(0, 4));
+    }
+
+    /// A resize finds the region again by the cursor, so every frame leaves
+    /// it on the region's first line.
+    #[test]
+    fn a_frame_leaves_the_cursor_on_the_first_line_of_the_region() {
+        let screen = Screen::new(60, 20);
+        let state = table(vec![], 3, 0);
+        screen.0.borrow_mut().set_cursor_position((0, 4)).unwrap();
+        let mut region = Region::open(|| screen.clone(), &state).unwrap();
+        screen.0.borrow_mut().set_cursor_position((9, 7)).unwrap();
+        region.draw(&state, &mut Scroll::default(), true).unwrap();
+        let cursor = screen.0.borrow().cursor_position();
+        assert_eq!(cursor, Position::new(0, 4));
+    }
+
+    /// Reopening asks the terminal where the cursor is, and a hook that is
+    /// reading the terminal would get the answer.
+    #[test]
+    fn nothing_is_reopened_while_something_else_reads_the_terminal() {
+        let screen = Screen::new(60, 30);
+        let opened = std::cell::Cell::new(0);
+        let backend = || {
+            opened.set(opened.get() + 1);
+            assert!(opened.get() <= 2, "reopened while something else reads");
+            screen.clone()
+        };
+        let mut region = Region::open(backend, &table(vec![], 5, 0)).unwrap();
+        let mut scroll = Scroll::default();
+        let mut draw = |rows| region.draw(&table(vec![], rows, 0), &mut scroll, false);
+        draw(5).unwrap();
+        draw(20).unwrap();
+        // 8 lines: header, 4 rows, the marker and the total's two.
+        assert_eq!(printed_names(&screen.text()).len(), 4);
+
+        screen.0.borrow_mut().resize(50, 30);
+        let before = screen.text();
+        draw(2).unwrap();
+        assert_eq!(screen.text(), before);
     }
 }

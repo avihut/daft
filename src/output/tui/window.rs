@@ -4,17 +4,19 @@
 //! draws as much of it as fits; the exit print writes all of it. Both go
 //! through [`paint`], so what is printed can't differ from what was drawn.
 
+use crossterm::event::KeyCode;
 use crossterm::queue;
 use crossterm::style::{ContentStyle, PrintStyledContent};
 use ratatui::{
     backend::IntoCrossterm,
     buffer::{Buffer, Cell},
     layout::{Constraint, Rect},
-    style::{Color, Style},
+    style::{Color, Style, Stylize},
     text::{Line, Span},
     widgets::{Paragraph, Row, Table, Widget},
 };
 use std::io::{self, Write};
+use std::ops::Range;
 
 /// Inter-column spacing in the live tables.
 pub(super) const COLUMN_SPACING: u16 = 2;
@@ -48,6 +50,9 @@ pub struct Sheet {
     /// Below the rows: size total, footer.
     pub foot: Vec<SheetLine>,
     pub widths: Vec<Constraint>,
+    /// Body lines to keep in view until the person scrolls: the ones being
+    /// worked on.
+    pub follow: Option<Range<usize>>,
 }
 
 impl Sheet {
@@ -77,6 +82,107 @@ impl Sheet {
             }
         }
         Ok(())
+    }
+}
+
+/// Rows kept on screen before the pinned lines around them are.
+const MIN_ROWS: usize = 3;
+
+/// Which of a sheet's rows the live region shows.
+pub struct Scroll {
+    offset: usize,
+    /// Rows on screen in the last frame, which is what a page is.
+    page: usize,
+    /// The person has scrolled, so the window is theirs.
+    taken: bool,
+    /// Whether keys reach this run, so whether to say which ones scroll.
+    pub keys: bool,
+}
+
+impl Default for Scroll {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            page: 1,
+            taken: false,
+            keys: true,
+        }
+    }
+}
+
+impl Scroll {
+    pub fn key(&mut self, code: KeyCode) {
+        self.offset = match code {
+            KeyCode::Up | KeyCode::Char('k') => self.offset.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.offset + 1,
+            KeyCode::PageUp => self.offset.saturating_sub(self.page),
+            KeyCode::PageDown => self.offset + self.page,
+            KeyCode::Char('g') => 0,
+            // The next frame stops it at the last page.
+            KeyCode::Char('G') => usize::MAX - self.page,
+            _ => return,
+        };
+        self.taken = true;
+    }
+
+    /// Cut `sheet` down to `height` lines. The lines around the rows stay put
+    /// and the rows scroll between them, with a marker under them for those
+    /// out of view.
+    pub fn fit(&mut self, mut sheet: Sheet, width: u16, height: u16) -> Vec<SheetLine> {
+        let height = usize::from(height);
+        if sheet.lines().len() <= height {
+            self.offset = 0;
+            self.page = sheet.body.len().max(1);
+            sheet.head.append(&mut sheet.body);
+            sheet.head.append(&mut sheet.foot);
+            return sheet.head;
+        }
+
+        // One line for the marker, where there is one to spare. When the
+        // pinned lines leave too little, the phases and the sort line go
+        // first, then the totals, then the column header.
+        let marker = usize::from(height > 1);
+        let spare = (height - marker).saturating_sub(MIN_ROWS.min(height - marker));
+        let mut excess = (sheet.head.len() + sheet.foot.len()).saturating_sub(spare);
+        let mut cut = |lines: &mut Vec<SheetLine>, keep: usize| {
+            let count = excess.min(lines.len().saturating_sub(keep));
+            lines.drain(..count);
+            excess -= count;
+        };
+        cut(&mut sheet.head, 1);
+        cut(&mut sheet.foot, 0);
+        cut(&mut sheet.head, 0);
+
+        let rows = height - marker - sheet.head.len() - sheet.foot.len();
+        if let Some(follow) = sheet.follow.filter(|_| !self.taken) {
+            self.offset = self.offset.max(follow.end.saturating_sub(rows));
+            self.offset = self.offset.min(follow.start);
+        }
+        let last = sheet.body.len().saturating_sub(rows);
+        self.offset = self.offset.min(last);
+        self.page = rows.max(1);
+
+        let mut lines = sheet.head;
+        lines.extend(sheet.body.into_iter().skip(self.offset).take(rows));
+        if marker == 1 {
+            lines.push(SheetLine::Text(self.marker(last, width)));
+        }
+        lines.append(&mut sheet.foot);
+        lines
+    }
+
+    fn marker(&self, last: usize, width: u16) -> Line<'static> {
+        let mut parts = Vec::new();
+        if self.offset > 0 {
+            parts.push(format!("\u{2191} {} above", self.offset));
+        }
+        if self.offset < last {
+            parts.push(format!("\u{2193} {} below", last - self.offset));
+        }
+        let text = format!(" {}", parts.join(" \u{b7} "));
+        let with_keys = format!("{text} \u{b7} j/k scroll");
+        let fits = Span::raw(&with_keys).width() <= usize::from(width);
+        Line::from(if self.keys && fits { with_keys } else { text }).dim()
     }
 }
 
@@ -216,5 +322,158 @@ mod tests {
             printed(&sheet(body, &[2, 2]), 40),
             "a   b\r\na line wider than both columns\r\na   over the second column\r\n\r\n"
         );
+    }
+
+    // ── The live window ─────────────────────────────────────────────────
+
+    fn text(line: &SheetLine) -> String {
+        match line {
+            SheetLine::Text(line) => line.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn named(prefix: &str, count: usize) -> Vec<SheetLine> {
+        (1..=count)
+            .map(|n| SheetLine::Text(format!("{prefix}{n}").into()))
+            .collect()
+    }
+
+    /// Two pinned lines above (the second stands for the column header), 41
+    /// rows, two pinned lines below.
+    fn long_sheet() -> Sheet {
+        Sheet {
+            head: named("head", 2),
+            body: named("row", 41),
+            foot: named("foot", 2),
+            ..Sheet::default()
+        }
+    }
+
+    fn shown(scroll: &mut Scroll, height: u16) -> Vec<String> {
+        let lines = scroll.fit(long_sheet(), 80, height);
+        lines.iter().map(text).collect()
+    }
+
+    fn rows(lines: &[String]) -> Vec<usize> {
+        lines
+            .iter()
+            .filter_map(|line| line.strip_prefix("row")?.parse().ok())
+            .collect()
+    }
+
+    #[test]
+    fn a_sheet_that_fits_is_shown_whole_with_no_marker() {
+        let lines = shown(&mut Scroll::default(), 45);
+        assert_eq!(lines.len(), 45);
+        assert_eq!(rows(&lines), (1..=41).collect::<Vec<_>>());
+        assert_eq!((&*lines[0], &*lines[44]), ("head1", "foot2"));
+    }
+
+    #[test]
+    fn the_lines_around_the_rows_stay_pinned_and_the_marker_counts() {
+        let mut scroll = Scroll::default();
+        let pinned = |lines: &[String]| {
+            assert_eq!(lines[..2], ["head1", "head2"]);
+            assert_eq!(lines[8..], ["foot1", "foot2"]);
+        };
+        // 10 lines: 2 + 5 rows + the marker + 2.
+        let lines = shown(&mut scroll, 10);
+        pinned(&lines);
+        assert_eq!(rows(&lines), [1, 2, 3, 4, 5]);
+        assert_eq!(lines[7], " \u{2193} 36 below \u{b7} j/k scroll");
+
+        scroll.key(KeyCode::Char('j'));
+        let lines = shown(&mut scroll, 10);
+        pinned(&lines);
+        assert_eq!(rows(&lines), [2, 3, 4, 5, 6]);
+        assert_eq!(
+            lines[7],
+            " \u{2191} 1 above \u{b7} \u{2193} 35 below \u{b7} j/k scroll"
+        );
+
+        scroll.key(KeyCode::Char('G'));
+        let lines = shown(&mut scroll, 10);
+        pinned(&lines);
+        assert_eq!(rows(&lines), [37, 38, 39, 40, 41]);
+        assert_eq!(lines[7], " \u{2191} 36 above \u{b7} j/k scroll");
+    }
+
+    #[test]
+    fn every_scroll_key_moves_and_none_leaves_the_table() {
+        use KeyCode::{Char, Down, PageDown, PageUp, Up};
+        let mut scroll = Scroll::default();
+        shown(&mut scroll, 10);
+        for (key, first) in [
+            (Char('k'), 1),
+            (Down, 2),
+            (Char('j'), 3),
+            (Up, 2),
+            (Char('k'), 1),
+            (PageDown, 6),
+            (PageDown, 11),
+            (PageUp, 6),
+            (Char('G'), 37),
+            (Char('j'), 37),
+            (PageDown, 37),
+            (Char('G'), 37),
+            (Char('k'), 36),
+            (Char('g'), 1),
+            (Char('x'), 1),
+        ] {
+            scroll.key(key);
+            assert_eq!(rows(&shown(&mut scroll, 10))[0], first, "after {key:?}");
+        }
+    }
+
+    #[test]
+    fn the_window_follows_active_rows_until_the_person_scrolls() {
+        let mut scroll = Scroll::default();
+        let at = |scroll: &mut Scroll, follow: Option<Range<usize>>| {
+            let mut sheet = long_sheet();
+            sheet.follow = follow;
+            let lines: Vec<String> = scroll.fit(sheet, 80, 10).iter().map(text).collect();
+            rows(&lines)
+        };
+        assert_eq!(at(&mut scroll, Some(0..1))[0], 1);
+        assert_eq!(at(&mut scroll, Some(19..20)), [16, 17, 18, 19, 20]);
+        // Already in view: the window holds still.
+        assert_eq!(at(&mut scroll, Some(17..18)), [16, 17, 18, 19, 20]);
+        // Nothing active: it stays where it was.
+        assert_eq!(at(&mut scroll, None), [16, 17, 18, 19, 20]);
+        assert_eq!(at(&mut scroll, Some(3..4))[0], 4);
+        // More than fits: the first of them.
+        assert_eq!(at(&mut scroll, Some(10..30))[0], 11);
+        scroll.key(KeyCode::Char('g'));
+        assert_eq!(at(&mut scroll, Some(30..31))[0], 1, "the person scrolled");
+    }
+
+    #[test]
+    fn the_marker_drops_its_key_hint_where_it_does_not_fit_or_apply() {
+        let marker = |scroll: &mut Scroll, width: u16| {
+            let lines = scroll.fit(long_sheet(), width, 10);
+            text(&lines[7])
+        };
+        let mut scroll = Scroll::default();
+        assert!(marker(&mut scroll, 24).ends_with("j/k scroll"));
+        assert_eq!(marker(&mut scroll, 23), " \u{2193} 36 below");
+        scroll.keys = false;
+        assert_eq!(marker(&mut scroll, 80), " \u{2193} 36 below");
+    }
+
+    #[test]
+    fn rows_outlast_the_pinned_lines_on_a_short_terminal() {
+        for height in 0..12u16 {
+            let lines = shown(&mut Scroll::default(), height);
+            assert_eq!(lines.len(), usize::from(height), "at {height}");
+            let rows = rows(&lines).len();
+            assert!(rows >= 1 || height == 0, "no row at {height}: {lines:?}");
+            assert!(rows >= 3 || height < 4, "at {height}: {lines:?}");
+        }
+        // The phases give way first, then the totals, then the column header.
+        assert_eq!(shown(&mut Scroll::default(), 7)[0], "head2");
+        assert_eq!(shown(&mut Scroll::default(), 7)[5..], ["foot1", "foot2"]);
+        assert_eq!(shown(&mut Scroll::default(), 5)[0], "head2");
+        assert_eq!(shown(&mut Scroll::default(), 4)[0], "row1");
     }
 }

@@ -62,6 +62,11 @@ as siblings, each containing a different branch.
 
 If the repository contains a .daft/hooks/ directory and the repository is
 trusted, lifecycle hooks are executed. See git-daft(1) for hook management.
+
+With several branches (-b, repeatable) on a terminal, progress is a table that
+follows the rows being worked on until you scroll it with the arrow keys or
+j/k, PgUp/PgDn, or g/G. However the run ends, the whole table is then printed
+as ordinary output. Ctrl+C starts no further worktree and exits with 130.
 "#)]
 pub struct Args {
     #[arg(help = "The repository URL to clone (HTTPS or SSH)")]
@@ -1288,6 +1293,8 @@ fn create_satellite_worktrees_tui(
     let shared_base_branch = base_branch.map(|s| s.to_string());
     let shared_base_path: Option<std::path::PathBuf> =
         worktree_infos.first().and_then(|info| info.path.clone());
+    let interrupt = Arc::new(crate::git::cancel::CancelFlag::new());
+    let orch_interrupt = Arc::clone(&interrupt);
     let orchestrator_handle = std::thread::spawn(move || {
         // Mark Fetch phase as already completed (bare clone happened before TUI)
         let _ = tx.send(DagEvent::TaskStarted {
@@ -1339,7 +1346,8 @@ fn create_satellite_worktrees_tui(
                     ),
                 );
 
-                let mut bridge = TuiBridge::new(executor, tx.clone(), base.clone());
+                let mut bridge = TuiBridge::new(executor, tx.clone(), base.clone())
+                    .with_interrupt(Some(&orch_interrupt));
 
                 let ctx = HookContext::new(
                     HookType::PostCreate,
@@ -1384,6 +1392,7 @@ fn create_satellite_worktrees_tui(
 
         // Process each satellite branch
         for (branch, worktree_path) in shared_satellite_paths.iter() {
+            orch_interrupt.hold_if_cancelled();
             // Send TaskStarted
             let _ = tx.send(DagEvent::TaskStarted {
                 phase: OperationPhase::Setup,
@@ -1419,7 +1428,8 @@ fn create_satellite_worktrees_tui(
                                     executor.trust_repository(&shared_git_dir, TrustLevel::Allow);
                             }
                         }
-                        let mut bridge = TuiBridge::new(executor, tx.clone(), branch.clone());
+                        let mut bridge = TuiBridge::new(executor, tx.clone(), branch.clone())
+                            .with_interrupt(Some(&orch_interrupt));
 
                         let ctx = HookContext::new(
                             HookType::PreCreate,
@@ -1506,7 +1516,8 @@ fn create_satellite_worktrees_tui(
                                 );
 
                                 let mut bridge =
-                                    TuiBridge::new(executor, tx.clone(), branch.clone());
+                                    TuiBridge::new(executor, tx.clone(), branch.clone())
+                                        .with_interrupt(Some(&orch_interrupt));
 
                                 let ctx = HookContext::new(
                                     HookType::PostCreate,
@@ -1582,7 +1593,8 @@ fn create_satellite_worktrees_tui(
             forge_prs: None,
         },
         None,
-    );
+    )
+    .with_interrupt(interrupt);
     let completed = table.run()?;
 
     // Wait for the worker thread to finish

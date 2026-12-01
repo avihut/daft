@@ -72,6 +72,16 @@ impl CancelFlag {
     }
 }
 
+impl CancelFlag {
+    /// Block for good once cancelled. For a worker about to take a step it
+    /// must not take any more, in a process that is on its way out.
+    pub fn hold_if_cancelled(&self) {
+        while self.is_cancelled() {
+            std::thread::park();
+        }
+    }
+}
+
 impl Default for CancelFlag {
     fn default() -> Self {
         Self::new()

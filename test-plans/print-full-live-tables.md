@@ -16,6 +16,26 @@ created, in a repo with 41 worktrees, at 30 and at 70 rows. Read the result with
 - [x] No run of blank lines above the prompt, at either height
 - [x] No copy of the live rows is left in scrollback
 
+## Live window
+
+- [x] `prune -v` in 12 rows: phases and column header stay at the top, the
+      footer at the bottom, the marker above it counts the lines out of view
+- [x] It follows the rows being pruned until `g`, then `j` moves it by a line
+- [x] Resize while `list --columns +size` runs, in tmux and in xterm.js: 30 to
+      15, 20 and 80 rows, 15 and back, 110 to 150 columns, and the same from 70
+      rows. One header and no duplicate rows in scrollback. Narrowing a region
+      that then no longer fits leaves its wrapped lines there.
+
+## Ctrl-C and an external kill
+
+On `prune`, `clone -b … -b …` and `repo remove --purge`, with a slow hook:
+
+- [x] `Ctrl-C` prints the table, with `⊘ interrupted` on the rows being worked
+      on and `waiting` on the rest, and exits with 130
+- [x] No worktree is removed or created after it, and no hook starts
+- [x] `kill -TERM` and `kill -HUP` do the same
+- [x] Afterwards `stty -a` has `icanon isig echo`, and the cursor is shown
+
 ## `shared manage`
 
 - [x] With more worktrees than lines the cursor stays in view to the last entry

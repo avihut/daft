@@ -12,11 +12,13 @@ It can also type: --send-after PATTERN:BYTES writes BYTES to the pty the
 first time PATTERN appears in the output. Repeat the flag to script a
 sequence (two Ctrl-Cs for a two-stage cancel, say); each trigger fires at
 most once, in the order its pattern appears. BYTES accepts Python escapes,
-so \\x03 is Ctrl-C.
+so \\x03 is Ctrl-C. --send-later SECONDS:BYTES instead waits that long after
+the trigger before it, for when no output can be the cue.
 
 --size ROWSxCOLS sets the window size (24x80 unless given).
 
-Usage: pty_run.py [--size ROWSxCOLS] [--send-after PATTERN:BYTES]... <log-file> <command> [args...]
+Usage: pty_run.py [--size ROWSxCOLS] [--send-after PATTERN:BYTES]...
+                  [--send-later SECONDS:BYTES]... <log-file> <command> [args...]
 """
 
 import fcntl
@@ -27,6 +29,7 @@ import struct
 import subprocess
 import sys
 import termios
+import time
 
 
 def parse_args(argv):
@@ -34,7 +37,7 @@ def parse_args(argv):
     triggers = []
     ctty = False
     size = (24, 80)
-    while argv and argv[0] in ("--send-after", "--ctty", "--size"):
+    while argv and argv[0] in ("--send-after", "--send-later", "--ctty", "--size"):
         if argv[0] == "--ctty":
             ctty = True
             argv = argv[1:]
@@ -48,7 +51,7 @@ def parse_args(argv):
         pattern, _, payload = spec.partition(":")
         triggers.append(
             [
-                pattern.encode(),
+                float(pattern) if argv[0] == "--send-later" else pattern.encode(),
                 payload.encode().decode("unicode_escape").encode("latin-1"),
             ]
         )
@@ -83,12 +86,17 @@ def main():
 
     tail = b""
     seen = b""
+    last_sent = time.monotonic()
     with open(log_path, "wb") as log:
         while True:
             try:
                 readable, _, _ = select.select([master], [], [], 0.2)
             except InterruptedError:
                 continue
+            if triggers and isinstance(triggers[0][0], float):
+                if time.monotonic() - last_sent >= triggers[0][0]:
+                    os.write(master, triggers.pop(0)[1])
+                    last_sent = time.monotonic()
             if master in readable:
                 try:
                     chunk = os.read(master, 4096)
@@ -110,9 +118,10 @@ def main():
                 # Fire any scripted input whose cue has now appeared. The
                 # first pending trigger only, so a sequence stays ordered
                 # even when one chunk satisfies several cues.
-                if triggers:
+                if triggers and isinstance(triggers[0][0], bytes):
                     seen += chunk
                     if triggers[0][0] in seen:
+                        last_sent = time.monotonic()
                         try:
                             os.write(master, triggers[0][1])
                         except OSError:

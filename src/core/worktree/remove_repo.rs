@@ -152,6 +152,7 @@ pub enum RemoveWorktreeOutcome {
 pub fn remove_worktree_filesystem(
     target: &RepoTarget,
     worktree_path: &Path,
+    before_fallback: impl Fn(std::process::ExitStatus) -> Result<()>,
 ) -> Result<RemoveWorktreeOutcome> {
     let try_git_remove = std::process::Command::new("git")
         .arg("--git-dir")
@@ -165,6 +166,7 @@ pub fn remove_worktree_filesystem(
         return Ok(RemoveWorktreeOutcome::Removed);
     }
 
+    before_fallback(try_git_remove.status)?;
     if worktree_path.exists() {
         std::fs::remove_dir_all(worktree_path)
             .with_context(|| format!("rm -rf {} failed", worktree_path.display()))?;
@@ -476,6 +478,25 @@ mod tests {
         );
     }
 
+    /// The fallback that deletes the directory by hand must not run before
+    /// its caller had a say.
+    #[test]
+    fn the_fallback_deletion_asks_before_it_deletes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("wt");
+        std::fs::create_dir(&worktree).unwrap();
+        let target = RepoTarget {
+            bare_git_dir: tmp.path().join("not-a-repo.git"),
+            project_root: tmp.path().to_path_buf(),
+        };
+        let refused = remove_worktree_filesystem(&target, &worktree, |_| bail!("no"));
+        assert!(
+            refused.is_err(),
+            "git can't remove it, so the fallback asks"
+        );
+        assert!(worktree.exists(), "nothing was deleted before it asked");
+    }
+
     #[test]
     fn remove_worktree_filesystem_deletes_dir_and_runs_git_remove() {
         let tmp = tempfile::tempdir().unwrap();
@@ -492,7 +513,7 @@ mod tests {
         assert!(wt.exists(), "worktree was not created");
 
         let target = resolve_repo(Some(tmp.path())).unwrap();
-        let outcome = remove_worktree_filesystem(&target, &wt).unwrap();
+        let outcome = remove_worktree_filesystem(&target, &wt, |_| Ok(())).unwrap();
         assert!(matches!(
             outcome,
             RemoveWorktreeOutcome::Removed | RemoveWorktreeOutcome::RemovedViaFallback

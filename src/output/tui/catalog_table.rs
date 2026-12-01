@@ -465,6 +465,7 @@ impl LiveScreen for CatalogTable {
             body,
             foot,
             widths: constraints,
+            follow: None,
         }
     }
 

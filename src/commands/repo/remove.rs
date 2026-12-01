@@ -42,6 +42,10 @@ everything below describes that mode alone:
   * Paths that are not inside a Git repository are refused: there are no files
     to delete. The default removal has no such requirement — it drops a
     catalog entry whatever state the recorded directory is in.
+  * On a terminal, progress is a table that follows the rows being worked on
+    until you scroll it with the arrow keys or j/k, PgUp/PgDn, or g/G. However
+    the run ends, the whole table is then printed as ordinary output. Ctrl+C
+    starts nothing new, prints the table as it stands, and exits with 130.
 "#)]
 pub struct Args {
     #[arg(
@@ -629,6 +633,7 @@ fn run_sequential(
             &settings.remote,
             main_worktree_path,
             &tx,
+            None,
         );
         let line = match &msg {
             TaskMessage::Removed => "removed".to_string(),
@@ -875,8 +880,11 @@ fn run_tui(
     let remote_name_for_tasks = Arc::clone(&remote_name_arc);
     let main_worktree_path_for_tasks = Arc::clone(&main_worktree_path_arc);
 
+    let interrupt = Arc::new(crate::git::cancel::CancelFlag::new());
+    let interrupt_for_tasks = Arc::clone(&interrupt);
+
     let orchestrator = std::thread::spawn(move || {
-        let executor = DagExecutor::new(dag, tx);
+        let executor = DagExecutor::new(dag, tx).with_cancel(Arc::clone(&interrupt_for_tasks));
         executor.run(
             move |task: &SyncTask,
                   outcomes: &HashSet<TaskOutcome>|
@@ -906,6 +914,7 @@ fn run_tui(
                             &remote_name_for_tasks,
                             main_worktree_path_for_tasks.as_deref(),
                             &tx_for_tasks,
+                            Some(&interrupt_for_tasks),
                         );
                         (s, m, outcomes.clone())
                     }
@@ -953,7 +962,8 @@ fn run_tui(
             forge_prs: None,
         },
         None,
-    );
+    )
+    .with_interrupt(interrupt);
     let completed = table.run()?;
 
     orchestrator

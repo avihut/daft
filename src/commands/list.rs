@@ -105,6 +105,10 @@ showing stays on screen, muted and no longer marked as refreshing, and the run
 keeps going until the remaining cells land. Press Esc again to exit without
 waiting for those. Ctrl+C still ends the run outright, as before.
 
+A table with more rows than the terminal has lines scrolls while it fills in:
+the arrow keys or j/k by a line, PgUp/PgDn by a page, g/G to either end. When
+the run ends, the whole table is printed as ordinary output.
+
 The pr column shows the pull/merge request each row relates to (#123 for a
 GitHub PR, !45 for a GitLab MR). It is on by default in repositories with a
 GitHub or GitLab remote and disappears silently — persisting across runs —

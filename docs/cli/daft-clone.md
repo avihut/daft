@@ -28,6 +28,12 @@ The command first queries the remote to determine the default branch (main,
 master, or other configured default), then performs a bare clone and creates
 the initial worktree.
 
+With several branches on a terminal, progress is a table that follows the rows
+being worked on. It scrolls when it is [longer than the
+terminal](./daft-list.md#long-tables), and is printed in full when the run ends.
+`Ctrl+C` starts no further worktree, prints the table as it stands, and exits
+with 130.
+
 ## See Also
 
 - [git worktree-clone](./git-worktree-clone.md) for full options reference

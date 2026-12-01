@@ -5,6 +5,8 @@
 //! without each reimplementing the wiring.
 
 use super::{columns::Column, driver::TuiRenderer, state::TuiState};
+use crate::git::cancel::CancelFlag;
+use crate::output::term_guard;
 use crate::{
     core::worktree::info_field::FieldSet,
     core::worktree::list::Stat,
@@ -16,6 +18,8 @@ use crate::{
     output::tui::WorktreeRow,
     output::tui::state::{GovernorSummary, HookSummaryEntry},
 };
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::{path::PathBuf, sync::mpsc};
 
 /// Configuration for a TUI table operation.
@@ -84,6 +88,56 @@ pub struct OperationTable {
     /// External cancel signal forwarded to the renderer (see
     /// [`Self::with_cancel_signal`]).
     cancel_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Cancelled by Ctrl-C (see [`Self::with_interrupt`]).
+    interrupt: Option<Arc<CancelFlag>>,
+}
+
+/// Ctrl-C and key input for a run whose caller neither holds raw mode nor
+/// handles a cancel. `ISIG` stays on, so Ctrl-C is a real SIGINT to the whole
+/// process group; all the handler does is cancel the flag and leave the print
+/// to the render loop.
+struct Interruptible {
+    flag: Arc<CancelFlag>,
+    keys_paused: Arc<AtomicBool>,
+    has_keys: bool,
+    _echo: term_guard::EchoCtlGuard,
+}
+
+impl Interruptible {
+    fn arm(flag: Arc<CancelFlag>) -> Self {
+        let echo = term_guard::EchoCtlGuard::new();
+        let keys_paused = Arc::new(AtomicBool::new(false));
+        let has_keys = term_guard::begin_key_input(Arc::clone(&keys_paused));
+        let on_interrupt = Arc::clone(&flag);
+        crate::interrupt::set_behavior(move || {
+            on_interrupt.soft_escalate_once();
+            // A second one doesn't wait for the print.
+            crate::interrupt::set_behavior(|| {
+                term_guard::restore_active_termios();
+                let _ = crossterm::execute!(std::io::stderr(), crossterm::cursor::Show);
+                std::process::exit(130);
+            });
+        });
+        Self {
+            flag,
+            keys_paused,
+            has_keys,
+            _echo: echo,
+        }
+    }
+
+    /// Give the terminal back. An interrupted run ends here: returning would
+    /// let the caller carry on with what it does after a finished one, which
+    /// in prune removes the current worktree.
+    fn finish(self) {
+        crate::interrupt::clear_behavior();
+        term_guard::end_key_input();
+        let flag = Arc::clone(&self.flag);
+        drop(self);
+        if flag.is_cancelled() {
+            std::process::exit(130);
+        }
+    }
 }
 
 impl OperationTable {
@@ -112,7 +166,16 @@ impl OperationTable {
             config,
             unowned_start_index,
             cancel_signal: None,
+            interrupt: None,
         }
+    }
+
+    /// Own Ctrl-C and the keys for this run. Ctrl-C cancels `flag`, which the
+    /// workers observe so that no new step starts, and then the table is
+    /// printed and the process exits with 130: [`Self::run`] does not return.
+    pub fn with_interrupt(mut self, flag: Arc<CancelFlag>) -> Self {
+        self.interrupt = Some(flag);
+        self
     }
 
     /// Observe an external cancel signal (see `TuiRenderer::with_cancel_signal`):
@@ -154,8 +217,17 @@ impl OperationTable {
         if let Some(cancel) = self.cancel_signal {
             renderer = renderer.with_cancel_signal(cancel);
         }
+        let interruptible = self.interrupt.map(Interruptible::arm);
+        if let Some(it) = &interruptible {
+            let (flag, paused) = (Arc::clone(&it.flag), Arc::clone(&it.keys_paused));
+            renderer = renderer.with_interrupt(flag, it.has_keys, paused);
+        }
 
-        let final_state = renderer.run()?;
+        let result = renderer.run();
+        if let Some(it) = interruptible {
+            it.finish();
+        }
+        let final_state = result?;
 
         Ok(CompletedTable {
             cancelled: final_state.live.cancelled,

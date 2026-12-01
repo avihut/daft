@@ -87,6 +87,11 @@ pruned, the command checks out the default branch before deleting the old branch
 
 Pre-remove and post-remove lifecycle hooks are executed for each worktree
 removal if the repository is trusted. See git-daft(1) for hook management.
+
+On a terminal, progress is a table that follows the rows being worked on until
+you scroll it with the arrow keys or j/k, PgUp/PgDn, or g/G. However the run
+ends, the whole table is then printed as ordinary output.
+Ctrl+C starts nothing new, prints the table as it stands, and exits with 130.
 "#)]
 pub struct Args {
     #[arg(short, long, action = clap::ArgAction::Count,
@@ -466,6 +471,9 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
     let orch_user_email: Arc<Option<String>> = Arc::new(user_email.clone());
     let orch_stat = stat;
 
+    let interrupt = Arc::new(crate::git::cancel::CancelFlag::new());
+    let orch_interrupt = Arc::clone(&interrupt);
+
     let orchestrator_handle = std::thread::spawn(move || {
         // ── Phase 1: Fetch ─────────────────────────────────────────────
         if !sync_shared::run_fetch_phase(&tx, &orch_settings.remote, None) {
@@ -507,7 +515,7 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
 
         // ── Phase 3: Run the DAG executor (skips the Fetch task) ───────
         let tx_for_tasks = tx.clone();
-        let executor = DagExecutor::new(dag, tx);
+        let executor = DagExecutor::new(dag, tx).with_cancel(Arc::clone(&orch_interrupt));
         executor.run(
             move |task: &SyncTask,
                   outcomes: &std::collections::HashSet<
@@ -540,6 +548,7 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
                             &shared_hooks_config,
                             &tx_for_tasks,
                             &orch_merged_witness,
+                            Some(&orch_interrupt),
                         );
                         if matches!(message, TaskMessage::Deferred) {
                             *deferred_branch_writer.lock().unwrap() = Some(branch_name.clone());
@@ -628,7 +637,8 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
             seeded_fields,
         },
         None,
-    );
+    )
+    .with_interrupt(interrupt);
     let completed = table.run()?;
 
     if let Some(handle) = collector_handle {

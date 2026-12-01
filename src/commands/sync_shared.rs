@@ -43,6 +43,7 @@ pub fn execute_prune_task(
     hooks_config: &HooksConfig,
     tx: &std::sync::mpsc::Sender<DagEvent>,
     merged_witness: &Arc<dyn crate::core::worktree::ports::ForgeMergedWitness>,
+    interrupt: Option<&Arc<crate::git::cancel::CancelFlag>>,
 ) -> (TaskStatus, TaskMessage) {
     let git = GitCommand::new(false);
     let ctx = prune::PruneContext {
@@ -72,7 +73,8 @@ pub fn execute_prune_task(
             );
         }
     };
-    let mut sink = TuiBridge::new(executor, tx.clone(), branch_name.to_string());
+    let mut sink =
+        TuiBridge::new(executor, tx.clone(), branch_name.to_string()).with_interrupt(interrupt);
     match prune::prune_single_branch(
         &ctx,
         branch_name,
@@ -459,7 +461,14 @@ pub fn execute_remove_worktree_task(
     remote_name: &str,
     main_worktree_path: Option<&std::path::Path>,
     tx: &mpsc::Sender<DagEvent>,
+    interrupt: Option<&crate::git::cancel::CancelFlag>,
 ) -> (TaskStatus, TaskMessage) {
+    // Nothing destructive begins once the run is interrupted.
+    let hold = || {
+        if let Some(interrupt) = interrupt {
+            interrupt.hold_if_cancelled();
+        }
+    };
     let label = entry.branch.clone().unwrap_or_else(|| "(detached)".into());
     let source_worktree = main_worktree_path.unwrap_or(&target.project_root);
 
@@ -474,7 +483,17 @@ pub fn execute_remove_worktree_task(
         &label,
     );
 
-    let outcome = remove_repo::remove_worktree_filesystem(target, &entry.path);
+    hold();
+    let outcome = remove_repo::remove_worktree_filesystem(target, &entry.path, |git| {
+        hold();
+        // The interrupt kills git as well, which is no reason to delete the
+        // directory some other way. Git can be gone before the flag is set.
+        anyhow::ensure!(
+            interrupt.is_none() || git.code().is_some(),
+            "git worktree remove was killed"
+        );
+        Ok(())
+    });
     if let Err(e) = outcome {
         return (
             TaskStatus::Failed,

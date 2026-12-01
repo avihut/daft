@@ -163,6 +163,136 @@ test_live_table_repo_list_prints_every_row_and_the_total() {
     fi
 }
 
+# Ctrl-C on the commands that delete or create worktrees. The ^S that follows
+# it stops the terminal's output, so the print can't finish for as long as a
+# hook takes: workers that don't stand still would go on to the next step, or
+# the next worktree, in that time. ^Q lets the print through.
+_lt_interrupted() {
+    local log="$1" rc=0
+    shift
+    # Wide, so the Status column has room to say what became of a row.
+    _lt_pty --ctty --size 24x160 --send-after "$LT_CUE:\\x03\\x13" --send-later '4:\x11' "$log" "$@" || rc=$?
+    if [[ $rc -ne 130 ]]; then
+        log_error "expected exit 130 after Ctrl-C, got $rc"
+        return 1
+    fi
+    _lt_assert_printed "$log" 24 || return 1
+    if ! grep -q "waiting" <<<"$LT_PRINTED"; then
+        log_error "every worktree was started after Ctrl-C"
+        return 1
+    fi
+}
+
+# A slow, trusted pre-remove hook in every worktree (they run the one in the
+# worktree being removed) that leaves a mark for each one it ran in.
+_lt_slow_hook() {
+    local branch
+    mkdir -p .daft/hooks || return 1
+    printf '#!/bin/sh\necho ran >>"%s"\nsleep 1\n' "$1" >.daft/hooks/worktree-pre-remove
+    chmod +x .daft/hooks/worktree-pre-remove
+    # Or prune would skip the worktrees as dirty.
+    echo .daft >>"$(git rev-parse --git-common-dir)/info/exclude"
+    for branch in $(_lt_branches); do
+        cp -R .daft "../$branch/" || return 1
+    done
+    daft hooks trust --force >/dev/null 2>&1
+}
+
+# Nothing was removed, and no hook started once the run was over.
+_lt_assert_untouched() {
+    local root="$1" marks="$2" before branch
+    if ! grep -q "⊘ interrupted" <<<"$LT_PRINTED"; then
+        log_error "the rows that were being removed are not marked as interrupted"
+        return 1
+    fi
+    for branch in $(_lt_branches); do
+        if [[ ! -e "$root/$branch/README.md" ]]; then
+            log_error "$branch was removed after Ctrl-C"
+            return 1
+        fi
+    done
+    before=$(wc -l <"$marks")
+    sleep 2
+    if [[ $before -lt 1 || $before -ge $LT_ROWS || $(wc -l <"$marks") -ne $before ]]; then
+        log_error "hooks ran for $before worktrees at the end, $(wc -l <"$marks") later"
+        return 1
+    fi
+}
+
+test_live_table_prune_starts_nothing_after_ctrl_c() {
+    _lt_repo "lt-prune-int" || return 1
+    local root log="$TEMP_BASE_DIR/lt-prune-int.log" branch
+    root=$(cd .. && pwd)
+    _lt_slow_hook "$root/marks" || return 1
+    : >"$root/marks"
+    for branch in $(_lt_branches); do
+        git branch -q -u "origin/$branch" "$branch" || return 1
+        git push -q origin --delete "$branch" || return 1
+    done
+    LT_CUE=pre-remove _lt_interrupted "$log" daft prune -v || return 1
+    _lt_assert_untouched "$root" "$root/marks"
+}
+
+test_live_table_repo_remove_starts_nothing_after_ctrl_c() {
+    _lt_repo "lt-remove-int" || return 1
+    local root log="$TEMP_BASE_DIR/lt-remove-int.log"
+    root=$(cd .. && pwd)
+    _lt_slow_hook "$root/marks" || return 1
+    : >"$root/marks"
+    cd "$root/.." || return 1
+    LT_CUE=pre-remove _lt_interrupted "$log" daft repo remove --purge -y "$root" || return 1
+    _lt_assert_untouched "$root" "$root/marks" || return 1
+    if ! git -C "$root/master" rev-parse -q --verify HEAD >/dev/null; then
+        log_error "the repository itself was removed after Ctrl-C"
+        return 1
+    fi
+}
+
+# A git that dies of the interrupt before daft has noticed it. Deleting the
+# directory by hand is for a git that refused, not for one that was killed.
+test_live_table_repo_remove_keeps_what_a_killed_git_left() {
+    _lt_repo "lt-remove-killed" || return 1
+    local root log="$TEMP_BASE_DIR/lt-remove-killed.log" bin="$PWD/../../bin" branch rc=0
+    root=$(cd .. && pwd)
+    mkdir -p "$bin" || return 1
+    printf '#!/bin/sh\ncase "$*" in *"worktree remove"*) kill -KILL $$ ;; esac\nexec "%s" "$@"\n' \
+        "$(command -v git)" >"$bin/git"
+    chmod +x "$bin/git"
+    cd "$root/.." || return 1
+    _lt_pty --size 24x160 "$log" \
+        env PATH="$bin:$PATH" daft repo remove --purge -y "$root" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        log_error "a killed git was reported as a success"
+        return 1
+    fi
+    for branch in master $(_lt_branches); do
+        if ! git -C "$root/$branch" rev-parse -q --verify HEAD >/dev/null; then
+            log_error "$branch was deleted by hand"
+            return 1
+        fi
+    done
+}
+
+test_live_table_clone_creates_nothing_after_ctrl_c() {
+    local remote branch log="$TEMP_BASE_DIR/lt-clone-int.log" args=() made=()
+    # A long name, for a print too big to leave through a stopped terminal.
+    local name="lt-clone-int-$(printf 'x%.0s' {1..80})"
+    remote=$(_lt_remote "$name") || return 1
+    for branch in $(_lt_branches); do
+        args+=(-b "$branch")
+    done
+    LT_CUE="setting up" _lt_interrupted "$log" \
+        daft clone --layout contained "$remote" "${args[@]}" || return 1
+    # One may have been past the last check when the Ctrl-C landed.
+    for branch in $(grep -oE "^waiting +w[0-9][0-9]" <<<"$LT_PRINTED" | grep -oE "w[0-9]+$"); do
+        [[ -e "$name/$branch" ]] && made+=("$branch")
+    done
+    if [[ ${#made[@]} -gt 1 ]]; then
+        log_error "created after Ctrl-C: ${made[*]}"
+        return 1
+    fi
+}
+
 # --- Test runner ---
 run_live_table_tests() {
     run_test "live_table_list_prints_every_row_and_the_total" test_live_table_list_prints_every_row_and_the_total
@@ -172,6 +302,10 @@ run_live_table_tests() {
     run_test "live_table_clone_prints_every_row_without_bars" test_live_table_clone_prints_every_row_without_bars
     run_test "live_table_repo_remove_prints_every_row" test_live_table_repo_remove_prints_every_row
     run_test "live_table_repo_list_prints_every_row_and_the_total" test_live_table_repo_list_prints_every_row_and_the_total
+    run_test "live_table_prune_starts_nothing_after_ctrl_c" test_live_table_prune_starts_nothing_after_ctrl_c
+    run_test "live_table_repo_remove_starts_nothing_after_ctrl_c" test_live_table_repo_remove_starts_nothing_after_ctrl_c
+    run_test "live_table_repo_remove_keeps_what_a_killed_git_left" test_live_table_repo_remove_keeps_what_a_killed_git_left
+    run_test "live_table_clone_creates_nothing_after_ctrl_c" test_live_table_clone_creates_nothing_after_ctrl_c
 }
 
 # Main execution (when run directly)

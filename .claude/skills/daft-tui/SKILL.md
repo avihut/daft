@@ -197,6 +197,13 @@ daft uses **both** depending on context:
   what fitted. A screen implements `LiveScreen::sheet`; it never sizes a
   viewport, reserves rows or places the cursor. Erase line by line: tmux moves
   the screen into scrollback when an erase starts at its top.
+  Rows that don't fit scroll between the pinned lines (`window.rs::Scroll`), and
+  a phased screen names the rows to follow in `Sheet::follow`.
+- **Ctrl-C in a live table that changes things** without raw mode
+  (`OperationTable::with_interrupt`): the keys come through `term_guard`, so
+  Ctrl-C stays a real SIGINT. It cancels a `CancelFlag` and `run()` never
+  returns. A worker checks the flag before each step it must not start, and
+  `hold_if_cancelled()` parks it there.
 - **Alternate screen** (`shared_picker/`) for interactive pickers. Full-screen
   takeover, restored on exit. Use this when the screen is a navigable UI, not
   a transcript.

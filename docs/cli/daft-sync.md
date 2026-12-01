@@ -34,6 +34,10 @@ If you are currently inside a worktree that gets pruned, the shell is redirected
 to a safe location (project root by default, or as configured via
 `daft.prune.cdTarget`).
 
+On a terminal, progress is a table that follows the rows being worked on. It
+scrolls when it is [longer than the
+terminal](./daft-list.md#long-tables), and is printed in full when the run ends.
+
 For fine-grained control over either phase, use `daft prune` and `daft update`
 separately.
 

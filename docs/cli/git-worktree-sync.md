@@ -48,6 +48,10 @@ interrupted rebase is aborted to restore the worktree; and sync prints partial
 results and exits 130. A second Ctrl+C force-kills anything still running and
 exits immediately.
 
+On a terminal, progress is a table that follows the rows being worked on until
+you scroll it with the arrow keys or j/k, PgUp/PgDn, or g/G. However the run
+ends, the whole table is then printed as ordinary output.
+
 For fine-grained control over either phase, use `daft prune` and `daft update`
 separately.
 

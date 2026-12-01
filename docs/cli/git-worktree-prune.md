@@ -63,6 +63,11 @@ pruned, the command checks out the default branch before deleting the old branch
 Pre-remove and post-remove lifecycle hooks are executed for each worktree
 removal if the repository is trusted. See git-daft(1) for hook management.
 
+On a terminal, progress is a table that follows the rows being worked on until
+you scroll it with the arrow keys or j/k, PgUp/PgDn, or g/G. However the run
+ends, the whole table is then printed as ordinary output.
+Ctrl+C starts nothing new, prints the table as it stands, and exits with 130.
+
 ## Usage
 
 ```
