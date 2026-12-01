@@ -19,6 +19,9 @@ pub struct FileTabState {
     /// All worktrees — `has_file` indicates which have a real copy.
     pub entries: Vec<WorktreeEntry>,
     pub list_cursor: usize,
+    /// First entry the worktree list shows (kept by the renderer, so the
+    /// list only moves when the cursor would leave it).
+    pub list_offset: usize,
     /// Index of the worktree selected as the collection source.
     pub selected: Option<usize>,
     /// Per-worktree materialization preference (parallel to `entries`).
@@ -46,6 +49,7 @@ impl FileTabState {
             rel_path,
             entries,
             list_cursor: initial_cursor,
+            list_offset: 0,
             selected: None,
             materialized: vec![false; len],
             preview_scroll: 0,
