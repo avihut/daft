@@ -7,20 +7,20 @@
 //! render — and in what order — comes from the same resolved `--columns`
 //! selection the blocking table uses. The screen implements [`LiveScreen`],
 //! so the shared [`super::TuiRenderer`] drives the terminal mechanics
-//! (inline viewport, tick cadence, Ctrl-C/raw-mode, final-frame cursor
-//! parking) — this file is pure state + drawing.
+//! (inline viewport, tick cadence, Ctrl-C/raw-mode, the print on exit) —
+//! this file is pure state + layout.
 
 use super::columns::truncate_with_ellipsis;
 use super::driver::LiveScreen;
 use super::render::{loading_shimmer_cell, not_loaded_cell, stale_cell};
+use super::window::{Sheet, SheetLine};
 use crate::core::columns::RepoListColumn;
 use crate::output::format::format_human_size;
 use ratatui::{
-    Frame,
-    layout::{Constraint, Position},
-    style::{Color, Modifier, Style},
+    layout::Constraint,
+    style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Cell, Row, Table},
+    widgets::{Cell, Row},
 };
 
 /// Events streamed by the size collector.
@@ -183,15 +183,6 @@ impl CatalogTable {
         self.columns.contains(&RepoListColumn::Size)
     }
 
-    /// Total worktree child rows across all repos. Children render only when
-    /// the Name column (their tree anchor) is selected.
-    fn child_count(&self) -> usize {
-        if !self.columns.contains(&RepoListColumn::Name) {
-            return 0;
-        }
-        self.rows.iter().map(|r| r.children.len()).sum()
-    }
-
     /// Sum of the size walks that have landed so far — the TOTAL footer
     /// grows live as cells fill, matching the worktree live table.
     fn total_loaded_bytes(&self) -> u64 {
@@ -309,7 +300,7 @@ impl CatalogTable {
                     cell
                 }
             }
-            SizeCell::Loading if self.cancelled => not_loaded_cell(width),
+            SizeCell::Loading if self.cancelled || final_frame => not_loaded_cell(width),
             SizeCell::Loading => loading_shimmer_cell(width, self.tick),
         }
     }
@@ -318,16 +309,7 @@ impl CatalogTable {
 impl LiveScreen for CatalogTable {
     type Event = CatalogEvent;
 
-    fn viewport_height(&self, extra_rows: u16) -> u16 {
-        // Header row + data rows (repos plus any worktree child rows) +
-        // TOTAL footer (separator + total, present only when a size column
-        // streams) + one row for cursor parking.
-        let footer: u16 = if self.has_size() { 2 } else { 0 };
-        1 + (self.rows.len() + self.child_count()) as u16 + footer + 1 + extra_rows
-    }
-
-    fn render(&self, frame: &mut Frame<'_>, final_frame: bool) {
-        let area = frame.area();
+    fn sheet(&self, width: u16, final_frame: bool) -> Sheet {
         let annotation = self.has_annotation();
         let data_columns = self.data_columns();
         let ann_w: u16 = if annotation { 1 } else { 0 };
@@ -336,7 +318,7 @@ impl LiveScreen for CatalogTable {
         let widths = self.fit_widths(
             &data_columns,
             &total_size,
-            area.width.saturating_sub(ann_w + ann_spacing),
+            width.saturating_sub(ann_w + ann_spacing),
         );
 
         let dim_underline = Style::default()
@@ -355,7 +337,7 @@ impl LiveScreen for CatalogTable {
         // Children anchor their tree glyph in the Name column; without it
         // there is nowhere coherent to hang them, so they are omitted.
         let name_selected = data_columns.contains(&RepoListColumn::Name);
-        let mut all_rows: Vec<Row> = Vec::new();
+        let mut body: Vec<SheetLine> = Vec::new();
         for (idx, row) in self.rows.iter().enumerate() {
             let dim = row.removed;
             let base = if dim {
@@ -419,7 +401,7 @@ impl LiveScreen for CatalogTable {
                     Style::default().bg(Color::Indexed(crate::styles::CURRENT_ROW_BG_INDEX)),
                 );
             }
-            all_rows.push(table_row);
+            body.push(SheetLine::Cells(table_row));
 
             if name_selected {
                 let child_total = row.children.len();
@@ -457,29 +439,20 @@ impl LiveScreen for CatalogTable {
                                 .bg(Color::Indexed(crate::styles::CURRENT_ROW_BG_INDEX)),
                         );
                     }
-                    all_rows.push(child_row);
+                    body.push(SheetLine::Cells(child_row));
                 }
             }
         }
 
         // TOTAL footer: blank separator + dim total under the Size column.
-        let footer_rows: u16 = if let Some(size_pos) =
-            data_columns.iter().position(|c| *c == RepoListColumn::Size)
-        {
+        let mut foot: Vec<SheetLine> = Vec::new();
+        if let Some(size_pos) = data_columns.iter().position(|c| *c == RepoListColumn::Size) {
             let num_columns = data_columns.len() + usize::from(annotation);
-            all_rows.push(Row::new(
-                (0..num_columns).map(|_| Cell::from("")).collect::<Vec<_>>(),
-            ));
-            let mut summary_cells: Vec<Cell> = (0..num_columns).map(|_| Cell::from("")).collect();
-            summary_cells[size_pos + usize::from(annotation)] = Cell::from(Span::styled(
-                total_size,
-                Style::default().add_modifier(Modifier::DIM),
-            ));
-            all_rows.push(Row::new(summary_cells));
-            2
-        } else {
-            0
-        };
+            let mut summary_cells: Vec<Cell> = vec![Cell::from(""); num_columns];
+            summary_cells[size_pos + usize::from(annotation)] = Cell::from(total_size.dim());
+            foot.push(SheetLine::blank());
+            foot.push(SheetLine::Cells(Row::new(summary_cells)));
+        }
 
         let mut constraints: Vec<Constraint> = Vec::new();
         if annotation {
@@ -487,19 +460,11 @@ impl LiveScreen for CatalogTable {
         }
         constraints.extend(widths.iter().map(|w| Constraint::Length(*w)));
 
-        let table = Table::new(all_rows, &constraints)
-            .header(Row::new(header_cells))
-            .column_spacing(2);
-        frame.render_widget(table, area);
-
-        if final_frame {
-            // Header + data rows (repos + children) + any footer rows.
-            let content_bottom =
-                area.y + 1 + (self.rows.len() + self.child_count()) as u16 + footer_rows;
-            frame.set_cursor_position(Position {
-                x: 0,
-                y: content_bottom,
-            });
+        Sheet {
+            head: vec![SheetLine::Cells(Row::new(header_cells))],
+            body,
+            foot,
+            widths: constraints,
         }
     }
 
@@ -547,8 +512,15 @@ impl LiveScreen for CatalogTable {
 mod tests {
     use super::*;
     use crate::core::columns::RepoColumnSelection;
-    use ratatui::Terminal;
+    use crate::output::tui::window::paint;
     use ratatui::backend::TestBackend;
+    use ratatui::{Frame, Terminal};
+
+    fn render(table: &CatalogTable, frame: &mut Frame, final_frame: bool) {
+        let area = frame.area();
+        let sheet = table.sheet(area.width, final_frame);
+        paint(&sheet.lines(), &sheet.widths, area, frame.buffer_mut());
+    }
 
     fn cells(name: &str, current: bool, removed: bool) -> CatalogRepoCells {
         CatalogRepoCells {
@@ -586,17 +558,6 @@ mod tests {
     }
 
     #[test]
-    fn viewport_height_covers_header_rows_footer_and_parking() {
-        let table = CatalogTable::new(
-            vec![cells("a", false, false), cells("b", false, false)],
-            columns(),
-        );
-        // 1 header + 2 rows + 2 footer + 1 parking.
-        assert_eq!(table.viewport_height(0), 6);
-        assert_eq!(table.viewport_height(3), 9);
-    }
-
-    #[test]
     fn render_emits_headers_and_one_line_per_repo() {
         let table = CatalogTable::new(
             vec![cells("alpha", true, false), cells("beta", false, false)],
@@ -604,7 +565,7 @@ mod tests {
         );
         let backend = TestBackend::new(100, 8);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
 
         let header = buffer_row(&terminal, 0, 100);
         for label in ["Name", "Worktrees", "Path", "Size", "Remote"] {
@@ -634,7 +595,7 @@ mod tests {
         let table = CatalogTable::new(vec![cells("alpha", false, false)], selection);
         let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         let header = buffer_row(&terminal, 0, 100);
         assert!(header.contains("Name") && header.contains("Size"));
         assert!(
@@ -651,7 +612,7 @@ mod tests {
         );
         let backend = TestBackend::new(100, 8);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         let buffer = terminal.backend().buffer();
         let bg = Color::Indexed(crate::styles::CURRENT_ROW_BG_INDEX);
         assert_eq!(
@@ -671,7 +632,7 @@ mod tests {
         let table = CatalogTable::new(vec![cells("alpha", false, false)], columns());
         let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         let header = buffer_row(&terminal, 0, 100);
         assert!(
             header.starts_with("Name"),
@@ -684,7 +645,7 @@ mod tests {
         let mut table = CatalogTable::new(vec![cells("alpha", false, false)], columns());
         let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         let row = buffer_row(&terminal, 1, 100);
         assert!(
             row.contains('\u{25AC}'),
@@ -695,7 +656,7 @@ mod tests {
             index: 0,
             bytes: Some(2048),
         });
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         let row = buffer_row(&terminal, 1, 100);
         assert!(
             !row.contains('\u{25AC}'),
@@ -718,7 +679,7 @@ mod tests {
             |table: &CatalogTable, final_frame: bool| -> (String, ratatui::style::Color) {
                 let backend = TestBackend::new(100, 6);
                 let mut terminal = Terminal::new(backend).unwrap();
-                terminal.draw(|f| table.render(f, final_frame)).unwrap();
+                terminal.draw(|f| render(table, f, final_frame)).unwrap();
                 let buffer = terminal.backend().buffer();
                 let row: String = (0..100)
                     .map(|x| buffer[(x, 1)].symbol().to_string())
@@ -774,7 +735,7 @@ mod tests {
             table.tick = SKELETON_BREATH_FRAMES / 2;
             let backend = TestBackend::new(100, 6);
             let mut terminal = Terminal::new(backend).unwrap();
-            terminal.draw(|f| table.render(f, false)).unwrap();
+            terminal.draw(|f| render(&table, f, false)).unwrap();
             let buffer = terminal.backend().buffer();
             let x = (0..100u16)
                 .find(|x| buffer[(*x, 1)].symbol() == "K")
@@ -814,7 +775,7 @@ mod tests {
         assert!(table.is_complete(), "fresh walk completes the cell");
         let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         let row = buffer_row(&terminal, 1, 100);
         assert!(row.contains("4K"), "fresh value supersedes stale: {row:?}");
     }
@@ -829,7 +790,7 @@ mod tests {
         .with_stale_sizes(vec![Some(1024 * 1024), Some(1024 * 1024)]);
         let backend = TestBackend::new(100, 8);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         let total_row = buffer_row(&terminal, 4, 100);
         assert!(
             total_row.contains("2.0M"),
@@ -872,7 +833,7 @@ mod tests {
         });
         let backend = TestBackend::new(100, 8);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         // Rows: 0 header, 1-2 data, 3 separator, 4 total.
         let total_row = buffer_row(&terminal, 4, 100);
         assert!(
@@ -907,7 +868,7 @@ mod tests {
         assert!(table.is_cancelled());
         let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         let row = buffer_row(&terminal, 1, 100);
         assert!(
             !row.contains('\u{25AC}'),
@@ -920,22 +881,13 @@ mod tests {
     }
 
     #[test]
-    fn viewport_height_counts_worktree_child_rows() {
-        let mut a = cells("a", false, false);
-        a.children = vec![child("main", false), child("feat/x", false)];
-        let table = CatalogTable::new(vec![a, cells("b", false, false)], columns());
-        // 1 header + 2 repo rows + 2 child rows + 2 footer + 1 parking.
-        assert_eq!(table.viewport_height(0), 8);
-    }
-
-    #[test]
     fn worktree_children_interleave_under_their_repo() {
         let mut alpha = cells("alpha", false, false);
         alpha.children = vec![child("main", false), child("feat/login", false)];
         let table = CatalogTable::new(vec![alpha, cells("beta", false, false)], columns());
         let backend = TestBackend::new(100, 10);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
 
         assert!(buffer_row(&terminal, 1, 100).contains("alpha"));
         let first_child = buffer_row(&terminal, 2, 100);
@@ -965,7 +917,7 @@ mod tests {
         let table = CatalogTable::new(vec![alpha], columns());
         let backend = TestBackend::new(100, 8);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         let buffer = terminal.backend().buffer();
         let bg = Color::Indexed(crate::styles::CURRENT_ROW_BG_INDEX);
         assert_ne!(
@@ -993,13 +945,13 @@ mod tests {
         alpha.children = vec![child("main", false)];
         let table = CatalogTable::new(vec![alpha], selection);
         assert_eq!(
-            table.viewport_height(0),
-            5,
+            table.sheet(100, false).body.len(),
+            1,
             "no child rows without their Name anchor"
         );
         let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         let row = buffer_row(&terminal, 2, 100);
         assert!(!row.contains('\u{2514}'), "no tree glyph rendered: {row:?}");
     }
@@ -1015,7 +967,7 @@ mod tests {
         });
         let backend = TestBackend::new(100, 8);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         // Rows: 0 header, 1 repo, 2 child, 3 separator, 4 total.
         let total_row = buffer_row(&terminal, 4, 100);
         assert!(
@@ -1034,7 +986,7 @@ mod tests {
         let table = CatalogTable::new(vec![alpha], columns());
         let backend = TestBackend::new(60, 8);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         let child_row = buffer_row(&terminal, 2, 60);
         assert!(
             child_row.contains("feature...") && !child_row.contains("anywhere"),
@@ -1058,7 +1010,7 @@ mod tests {
         let table = CatalogTable::new(vec![alpha], columns());
         let backend = TestBackend::new(100, 8);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         let row = buffer_row(&terminal, 2, 100);
         assert!(
             row.contains("(detached)"),
@@ -1071,7 +1023,7 @@ mod tests {
         let table = CatalogTable::new(vec![cells("alpha", false, true)], columns());
         let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| table.render(f, false)).unwrap();
+        terminal.draw(|f| render(&table, f, false)).unwrap();
         let buffer = terminal.backend().buffer();
         // Find the first cell of the name and assert the DIM modifier.
         let x = (0..100u16)

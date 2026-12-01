@@ -418,9 +418,6 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
     let phases = vec![OperationPhase::Fetch, OperationPhase::Prune];
     let cwd = std::env::current_dir().unwrap_or_else(|_| project_root.clone());
 
-    // Capture count before worktree_infos is moved into OperationTable.
-    let worktree_count = worktree_infos.len();
-
     let hooks_config = crate::core::settings::load_hooks_config()?;
 
     // ── Create channel and spawn orchestrator ──────────────────────────
@@ -613,14 +610,6 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
     };
 
     // ── Run TUI via OperationTable on main thread ──────────────────────
-    // Budget hook + job sub-rows per worktree (2 hooks × ~3 jobs each).
-    // Not all worktrees will have hooks, but the ratatui inline viewport
-    // cannot grow after creation, so over-allocate.
-    let hook_extra_rows = if args.verbose >= 1 {
-        (worktree_count as u16) * 8
-    } else {
-        0
-    };
     let table = OperationTable::new(
         phases,
         worktree_infos,
@@ -632,7 +621,6 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
             columns: tui_columns,
             columns_explicit,
             sort_spec,
-            extra_rows: 5 + hook_extra_rows,
             verbosity: args.verbose,
             pin_default_branch: true,
             forge_prs: forge_lookup,

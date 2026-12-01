@@ -758,22 +758,6 @@ fn run_tui(
                 .map(|info| (info.name.clone(), info.owner.clone()))
                 .collect(),
         );
-    // Budget hook + job sub-rows per worktree. Not all worktrees will have
-    // hooks, but the ratatui inline viewport cannot grow after creation, so
-    // over-allocate. A recognized hook manager (#753) turns one opaque
-    // pre-push job into its real job list — lefthook runs of 6-8 jobs are
-    // ordinary — so 16 rows per worktree covers a realistic run. Saturating:
-    // a fleet large enough to overflow `len * 16` (~4096 worktrees) must clamp
-    // high, never wrap to a tiny value that clips every hook row. Ratatui caps
-    // the viewport at the terminal height regardless, which is the true ceiling
-    // — a run whose sub-rows genuinely exceed the terminal height still clips,
-    // an inherent limit of a fixed inline viewport.
-    let hook_extra_rows: u16 = if args.verbose >= 1 {
-        u16::try_from(worktree_infos.len().saturating_mul(16)).unwrap_or(u16::MAX)
-    } else {
-        0
-    };
-
     // ── Create channel and spawn orchestrator ──────────────────────────
     let (tx, rx) = std::sync::mpsc::channel();
     // Clone for the streaming collector below, since `tx` is moved into the
@@ -1319,7 +1303,6 @@ fn run_tui(
             columns: tui_columns,
             columns_explicit,
             sort_spec,
-            extra_rows: hook_extra_rows.saturating_add(5),
             verbosity: args.verbose,
             pin_default_branch: true,
             partition_by_owner: false, // External unowned_start_index drives the partition.

@@ -14,7 +14,9 @@ sequence (two Ctrl-Cs for a two-stage cancel, say); each trigger fires at
 most once, in the order its pattern appears. BYTES accepts Python escapes,
 so \\x03 is Ctrl-C.
 
-Usage: pty_run.py [--send-after PATTERN:BYTES]... <log-file> <command> [args...]
+--size ROWSxCOLS sets the window size (24x80 unless given).
+
+Usage: pty_run.py [--size ROWSxCOLS] [--send-after PATTERN:BYTES]... <log-file> <command> [args...]
 """
 
 import fcntl
@@ -31,10 +33,16 @@ def parse_args(argv):
     """Split leading flags from the log path and command."""
     triggers = []
     ctty = False
-    while argv and argv[0] in ("--send-after", "--ctty"):
+    size = (24, 80)
+    while argv and argv[0] in ("--send-after", "--ctty", "--size"):
         if argv[0] == "--ctty":
             ctty = True
             argv = argv[1:]
+            continue
+        if argv[0] == "--size":
+            rows, _, cols = argv[1].partition("x")
+            size = (int(rows), int(cols))
+            argv = argv[2:]
             continue
         spec = argv[1]
         pattern, _, payload = spec.partition(":")
@@ -45,14 +53,14 @@ def parse_args(argv):
             ]
         )
         argv = argv[2:]
-    return triggers, ctty, argv[0], argv[1:]
+    return triggers, ctty, size, argv[0], argv[1:]
 
 
 def main():
-    triggers, ctty, log_path, cmd = parse_args(sys.argv[1:])
+    triggers, ctty, size, log_path, cmd = parse_args(sys.argv[1:])
     master, slave = pty.openpty()
     # ratatui needs a non-zero viewport; 24x80 matches a classic terminal.
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))
 
     # --ctty: make the child a session leader owning this pty, so writing
     # \x03 to the master actually raises SIGINT in it. Without it the pty has

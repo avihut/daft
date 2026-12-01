@@ -26,9 +26,6 @@ pub struct TableConfig {
     pub columns_explicit: bool,
     /// User-specified sort order (`None` = default alphabetical).
     pub sort_spec: Option<SortSpec>,
-    /// Extra rows to reserve in the viewport for dynamically discovered entries
-    /// (e.g., gone branches found after fetch, or branches cloned incrementally).
-    pub extra_rows: u16,
     /// Verbosity level.  `>= 1` enables hook sub-rows in the TUI.
     pub verbosity: u8,
     /// Pin the default branch to the first row regardless of `--sort`.
@@ -153,8 +150,7 @@ impl OperationTable {
         // for callers without forge data.
         state.live.cfg.forge_prs = self.config.forge_prs;
 
-        let mut renderer =
-            TuiRenderer::new(state, self.receiver).with_extra_rows(self.config.extra_rows);
+        let mut renderer = TuiRenderer::new(state, self.receiver);
         if let Some(cancel) = self.cancel_signal {
             renderer = renderer.with_cancel_signal(cancel);
         }
@@ -184,7 +180,6 @@ mod tests {
             columns: None,
             columns_explicit: false,
             sort_spec: None,
-            extra_rows: 0,
             verbosity: 0,
             pin_default_branch: true,
             partition_by_owner: true,
@@ -197,7 +192,6 @@ mod tests {
             columns: None,
             columns_explicit: false,
             sort_spec: None,
-            extra_rows: 0,
             verbosity: 1,
             pin_default_branch: true,
             partition_by_owner: true,

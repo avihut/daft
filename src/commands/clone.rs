@@ -1573,14 +1573,12 @@ fn create_satellite_worktrees_tui(
             columns: tui_columns,
             columns_explicit,
             sort_spec: None,
-            extra_rows: 5 + (satellite_count as u16) * 8,
             verbosity,
             pin_default_branch: true,
             partition_by_owner: false, // Clone does not partition by owner.
-            // Clone seeds bare `WorktreeInfo::empty(...)` stubs and streams
-            // the populated fields via `list_stream::spawn` (see
-            // `stream_post_setup_info`). Nothing is finalized at seed time.
-            seeded_fields: FieldSet::EMPTY,
+            // Seed-finalize the complement of what `spawn_post_clone_refresh`
+            // streams: a field nobody collects is blank, not in flight.
+            seeded_fields: !FieldSet::POST_CLONE,
             forge_prs: None,
         },
         None,
@@ -1965,7 +1963,7 @@ fn spawn_post_clone_refresh(
     let handle = list_stream::spawn(
         list_stream::CollectorRequest {
             targets: vec![target],
-            fields: FieldSet::LAST_COMMIT | FieldSet::BRANCH_AGE,
+            fields: FieldSet::POST_CLONE,
             stat: Stat::Summary,
             source: PatchSource::PostTask(OperationPhase::Setup),
             ctx,

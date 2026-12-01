@@ -812,21 +812,6 @@ fn main_worktree_path(
         .map(|w| w.path.as_path())
 }
 
-/// Reserve viewport rows for hook sub-rows: at most 2 hooks per worktree
-/// (pre-remove + post-remove), with a couple of job sub-rows each. We
-/// over-allocate because the inline ratatui viewport cannot grow.
-///
-/// Always allocates the per-worktree slack regardless of verbosity: hooks
-/// during `daft repo remove` may be doing critical teardown (docker, networks,
-/// mounts) and the user shouldn't have to pass `-v` to see them run.
-///
-/// Uses saturating arithmetic so absurdly large worktree counts (>16k) don't
-/// overflow `u16` — the viewport just clamps to its max.
-fn hook_viewport_budget(worktrees_len: usize) -> u16 {
-    let total = worktrees_len.saturating_mul(4).saturating_add(5);
-    total.try_into().unwrap_or(u16::MAX)
-}
-
 fn run_tui(
     target: &crate::core::worktree::remove_repo::RepoTarget,
     worktrees: &[crate::core::worktree::remove_repo::WorktreeEntry],
@@ -939,7 +924,6 @@ fn run_tui(
     });
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let extra_rows = hook_viewport_budget(worktrees.len());
     // Bump verbosity to at least 1 so hook sub-rows render in the TUI. For
     // `daft repo remove`, hooks may be doing critical teardown (docker,
     // networks, mounts) and the user shouldn't have to pass `-v` to see them.
@@ -957,7 +941,6 @@ fn run_tui(
             columns: None,
             columns_explicit: false,
             sort_spec: None,
-            extra_rows,
             verbosity: table_verbosity,
             pin_default_branch: false,
             partition_by_owner: false,
@@ -1412,33 +1395,6 @@ mod tests {
             info.branch_creation_timestamp.is_some(),
             "branch_creation_timestamp must be populated for non-detached worktrees so the Age column has data",
         );
-    }
-
-    #[test]
-    fn hook_viewport_budget_nonzero_for_default_verbosity() {
-        // Bug 3: hook viewport must be allocated regardless of verbosity, so
-        // hook progress is visible at the default `verbose=0`.
-        assert!(
-            hook_viewport_budget(0) > 0,
-            "budget must reserve baseline rows even with no worktrees"
-        );
-        assert!(
-            hook_viewport_budget(2) > hook_viewport_budget(0),
-            "budget must scale with worktree count"
-        );
-        assert_eq!(hook_viewport_budget(2), 5 + 2 * 4);
-    }
-
-    #[test]
-    fn hook_viewport_budget_saturates_on_huge_input() {
-        // PR-review hardening: a wildly large worktree count must clamp to
-        // `u16::MAX` rather than overflow. The previous unchecked
-        // `worktrees_len as u16 * 4` would panic in debug for >16383 and wrap
-        // silently in release.
-        assert_eq!(hook_viewport_budget(usize::MAX), u16::MAX);
-        assert_eq!(hook_viewport_budget(u16::MAX as usize), u16::MAX);
-        // Just below the saturation threshold should still scale linearly.
-        assert_eq!(hook_viewport_budget(100), 5 + 100 * 4);
     }
 
     #[test]
