@@ -36,7 +36,8 @@ to a safe location (project root by default, or as configured via
 
 On a terminal, progress is a table that follows the rows being worked on. It
 scrolls when it is [longer than the
-terminal](./daft-list.md#long-tables), and is printed in full when the run ends.
+terminal](./daft-list.md#long-tables), and is printed in full when the run ends,
+with [a count of what became of its rows](./daft-list.md#row-counts).
 
 For fine-grained control over either phase, use `daft prune` and `daft update`
 separately.

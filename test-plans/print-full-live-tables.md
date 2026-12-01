@@ -36,6 +36,16 @@ On `prune`, `clone -b … -b …` and `repo remove --purge`, with a slow hook:
 - [x] `kill -TERM` and `kill -HUP` do the same
 - [x] Afterwards `stty -a` has `icanon isig echo`, and the cursor is shown
 
+## Summary line
+
+- [x] `list`, `list -a`, `list --all-repos` (one per repository),
+      `repo list     --columns +size`: the rows counted by kind, under the size
+      total
+- [x] `prune`, `sync`, `clone -b … -b …`, `repo remove --purge`: the rows and
+      what became of them
+- [x] Piped, every one of them is byte for byte what it was, and so are
+      `--format json` and `--format tsv`
+
 ## `shared manage`
 
 - [x] With more worktrees than lines the cursor stays in view to the last entry

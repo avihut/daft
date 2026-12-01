@@ -25,9 +25,10 @@ use crate::commands::list::PriorityMaxExcept;
 use crate::core::columns::{RepoColumnSelection, RepoListColumn, ResolvedColumns};
 use crate::output::emit::{self, Cell, EmitArgs, EmitPayload, Table};
 use crate::output::format::{display_path, format_human_size};
+use crate::output::summary;
 use crate::output::tui::{
     CatalogEvent, CatalogRepoCells, CatalogTable, CatalogWorktreeCells, LiveScreen, TuiRenderer,
-    tree_glyph,
+    count_rows, tree_glyph,
 };
 use crate::output::{CliOutput, Output, OutputConfig};
 use crate::store::{CatalogRepoRow, RepoSizeRow};
@@ -59,6 +60,8 @@ Press Esc (or Ctrl+C) to stop waiting: repositories already measured keep
 their figure, the rest show a dash. While they stream in, a table with more
 rows than the terminal has lines scrolls: the arrow keys or j/k by a line,
 PgUp/PgDn by a page, g/G to either end. It is printed in full at the end.
+In a terminal the table ends with a count, for example
+12 repositories · 2 removed; piped and structured output don't have that line.
 
 The recorded worktree layout (+layout) and default branch (+branch) are
 likewise opt-in; structured output includes both by default.
@@ -187,6 +190,7 @@ pub fn run() -> Result<()> {
             term_width
         )
     );
+    summary::print(&count_rows(&cells), has_size);
     Ok(())
 }
 

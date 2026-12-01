@@ -39,8 +39,9 @@ everything below describes that mode alone:
     catalog entry whatever state the recorded directory is in.
   * On a terminal, progress is a table that follows the rows being worked on
     until you scroll it with the arrow keys or j/k, PgUp/PgDn, or g/G. However
-    the run ends, the whole table is then printed as ordinary output. Ctrl+C
-    starts nothing new, prints the table as it stands, and exits with 130.
+    the run ends, the whole table is then printed as ordinary output, with a
+    count of what became of its rows. Ctrl+C starts nothing new, prints the
+    table as it stands, and exits with 130.
 
 ## Usage
 

@@ -141,6 +141,25 @@ that never landed shows a dash.
 tables the same way. Those that change something also follow the rows being
 worked on, until you scroll.
 
+### Row counts
+
+In a terminal the table ends with its rows counted by kind, since they are not
+all worktrees:
+
+```
+60 worktrees · 4 branches · 3 open PRs
+```
+
+`daft repo list` counts repositories, and commands that change something also
+say what became of the rows, in the words of the Status column:
+
+```
+60 worktrees · 57 up to date · 2 diverged · 1 failed
+```
+
+Rows that a run ended without finishing are counted as `unfinished`. Piped
+output and `--format` don't have this line.
+
 ### Listing other repositories
 
 Give a [cataloged repository](/graph/repo-catalog) as the positional argument

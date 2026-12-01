@@ -16,7 +16,7 @@ mod state;
 mod window;
 
 pub use catalog_table::{
-    CatalogEvent, CatalogRepoCells, CatalogTable, CatalogWorktreeCells, tree_glyph,
+    CatalogEvent, CatalogRepoCells, CatalogTable, CatalogWorktreeCells, count_rows, tree_glyph,
 };
 pub use columns::Column;
 pub use driver::{EscOutcome, LiveScreen, RawModeGuard, TuiRenderer, enable_raw_mode_guard};

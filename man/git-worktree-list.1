@@ -76,6 +76,10 @@ A table with more rows than the terminal has lines scrolls while it fills in:
 the arrow keys or j/k by a line, PgUp/PgDn by a page, g/G to either end. When
 the run ends, the whole table is printed as ordinary output.
 .PP
+In a terminal the table ends with its rows counted by kind, for example
+60 worktrees · 4 branches · 3 open PRs. Piped and structured output don\*(Aqt have
+that line.
+.PP
 The pr column shows the pull/merge request each row relates to (#123 for a
 GitHub PR, !45 for a GitLab MR). It is on by default in repositories with a
 GitHub or GitLab remote and disappears silently — persisting across runs —

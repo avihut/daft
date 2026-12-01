@@ -4,6 +4,7 @@
 //! draws as much of it as fits; the exit print writes all of it. Both go
 //! through [`paint`], so what is printed can't differ from what was drawn.
 
+use crate::output::summary::SEPARATOR;
 use crossterm::event::KeyCode;
 use crossterm::queue;
 use crossterm::style::{ContentStyle, PrintStyledContent};
@@ -60,6 +61,31 @@ impl Sheet {
     /// fleet must clamp high, never wrap to a tiny value.
     pub fn height(&self) -> u16 {
         u16::try_from(self.lines().len()).unwrap_or(u16::MAX)
+    }
+
+    /// End the sheet with a line of counts, after a blank one unless the size
+    /// total already brought it. Broken where it doesn't fit: a count cut off
+    /// the end could be the one that says something failed.
+    pub fn push_summary(&mut self, counts: Vec<Span<'static>>, width: u16) {
+        if counts.is_empty() {
+            return;
+        }
+        if self.foot.is_empty() {
+            self.foot.push(SheetLine::blank());
+        }
+        let mut line = Line::default();
+        for count in counts {
+            if !line.spans.is_empty() {
+                let with_count = line.width() + SEPARATOR.chars().count() + count.width();
+                if with_count > usize::from(width) {
+                    self.foot.push(SheetLine::Text(std::mem::take(&mut line)));
+                } else {
+                    line.push_span(SEPARATOR.dim());
+                }
+            }
+            line.push_span(count);
+        }
+        self.foot.push(SheetLine::Text(line));
     }
 
     pub fn lines(&self) -> Vec<&SheetLine> {

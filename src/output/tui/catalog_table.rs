@@ -16,6 +16,7 @@ use super::render::{loading_shimmer_cell, not_loaded_cell, stale_cell};
 use super::window::{Sheet, SheetLine};
 use crate::core::columns::RepoListColumn;
 use crate::output::format::format_human_size;
+use crate::output::summary;
 use ratatui::{
     layout::Constraint,
     style::{Color, Modifier, Style, Stylize},
@@ -77,6 +78,13 @@ impl CatalogWorktreeCells {
     pub fn branch_label(&self) -> &str {
         self.branch.as_deref().unwrap_or("(detached)")
     }
+}
+
+/// The counts that end the table, here and in its static form.
+pub fn count_rows(rows: &[CatalogRepoCells]) -> Vec<String> {
+    let removed = rows.iter().filter(|row| row.removed).count();
+    let worktrees = rows.iter().map(|row| row.children.len()).sum();
+    summary::repositories(rows.len() - removed, removed, worktrees)
 }
 
 /// Tree glyph for child row `index` of `count` — sync/prune's sub-row
@@ -460,13 +468,16 @@ impl LiveScreen for CatalogTable {
         }
         constraints.extend(widths.iter().map(|w| Constraint::Length(*w)));
 
-        Sheet {
+        let mut sheet = Sheet {
             head: vec![SheetLine::Cells(Row::new(header_cells))],
             body,
             foot,
             widths: constraints,
             follow: None,
-        }
+        };
+        let counts = count_rows(&self.rows);
+        sheet.push_summary(counts.into_iter().map(Stylize::dim).collect(), width);
+        sheet
     }
 
     fn apply_event(&mut self, event: &CatalogEvent) {
@@ -1034,5 +1045,31 @@ mod tests {
             buffer[(x, 1)].style().add_modifier.contains(Modifier::DIM),
             "removed row cells should be dim"
         );
+    }
+
+    #[test]
+    fn the_table_ends_with_its_counts_after_the_size_total() {
+        let mut with_children = cells("a", false, false);
+        with_children.children = vec![child("main", false), child("feat", false)];
+        let rows = vec![
+            with_children,
+            cells("b", false, false),
+            cells("c", false, true),
+        ];
+        let sheet = CatalogTable::new(rows, columns()).sheet(100, true);
+        let mut out = Vec::new();
+        sheet.print(100, &mut out).unwrap();
+        let text = console::strip_ansi_codes(std::str::from_utf8(&out).unwrap()).into_owned();
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        let end = lines.len() - 1;
+        assert_eq!(
+            lines[end - 1],
+            "2 repositories \u{b7} 1 removed \u{b7} 2 worktrees"
+        );
+        assert!(lines[end - 2].trim().ends_with("<1K"), "{lines:?}");
+        assert_eq!(lines[end - 3], "");
+        for span in count_rows(&[cells("a", false, true)]) {
+            assert_eq!(span, "1 removed");
+        }
     }
 }

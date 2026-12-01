@@ -804,7 +804,7 @@ mod tests {
         let done = vec![DagEvent::WorktreeInfoCollectionDone];
         let (_, lines) = run_on(&screen, table(vec![], 41, 0), done, true, vec![]);
         assert_eq!(printed_names(&lines), names(41));
-        assert!(lines.last().unwrap().contains("<1K"), "{lines:?}");
+        assert_eq!(lines[42..], ["", "      <1K", "41 worktrees"]);
     }
 
     #[test]
@@ -846,8 +846,8 @@ mod tests {
             .draw(&table(vec![], 90, 0), &mut scroll, true)
             .unwrap();
         assert_eq!(region.height, 30);
-        // All but the column header, the marker and the size total's two lines.
-        assert_eq!(region_rows(&screen), 26);
+        // All but the column header, the marker and the footer's three lines.
+        assert_eq!(region_rows(&screen), 25);
     }
 
     /// A cold forge cache: the PR rows land after the table is on screen. They
@@ -998,7 +998,7 @@ mod tests {
         let (_, lines) = run_on(&Screen::new(60, 10), state, done, true, vec![]);
         let column = lines[0].find("Size").unwrap();
         assert_eq!(
-            lines.last().unwrap().find("205.0G"),
+            lines[lines.len() - 2].find("205.0G"),
             Some(column),
             "{lines:?}"
         );
@@ -1043,12 +1043,13 @@ mod tests {
         let keys = vec![KeyCode::Char('j'), KeyCode::PageDown, KeyCode::Char('G')];
         let seen = frames(TuiRenderer::new(table(vec![], 41, 0), rx), &screen, keys);
         let first = |frame: &[String]| printed_names(frame)[0].clone();
-        // Header, 6 rows, marker, and the size total's two lines.
+        // Header, 5 rows, marker, and the footer's three lines.
         let firsts: Vec<String> = seen.iter().map(|frame| first(frame)).collect();
-        assert_eq!(firsts, ["w01", "w02", "w08", "w36"]);
+        assert_eq!(firsts, ["w01", "w02", "w07", "w37"]);
         for frame in &seen {
             assert!(frame[0].starts_with("Name"), "{frame:?}");
-            assert!(frame[7].contains("j/k scroll"), "{frame:?}");
+            assert!(frame[6].contains("j/k scroll"), "{frame:?}");
+            assert_eq!(frame[9], "41 worktrees");
         }
     }
 
@@ -1259,7 +1260,7 @@ mod tests {
             let names = printed_names(&text);
             let headers = text.iter().filter(|l| l.starts_with("Name")).count();
             assert_eq!(headers, 1, "{width}x{height}: {text:?}");
-            let shown = usize::from(height).saturating_sub(4).min(41);
+            let shown = usize::from(height).saturating_sub(5).clamp(3, 41);
             assert_eq!(names, self::names(41)[..shown], "{width}x{height}");
             assert_eq!(
                 screen.scrollback(),
@@ -1330,7 +1331,7 @@ mod tests {
         let mut draw = |rows| region.draw(&table(vec![], rows, 0), &mut scroll, false);
         draw(5).unwrap();
         draw(20).unwrap();
-        // 8 lines: header, 4 rows, the marker and the total's two.
+        // 9 lines: header, 4 rows, the marker and the footer's three.
         assert_eq!(printed_names(&screen.text()).len(), 4);
 
         screen.0.borrow_mut().resize(50, 30);

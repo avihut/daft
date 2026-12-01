@@ -10,6 +10,7 @@ use crate::core::worktree::forge_ref::{PrStatus, PrStatusColor};
 use crate::core::worktree::info_field::FieldSet;
 use crate::core::worktree::list::{EntryKind, Stat, WorktreeInfo};
 use crate::output::format::{self, ColumnContext, ColumnValues, format_human_size};
+use crate::output::summary;
 use crate::styles;
 use ratatui::{
     layout::Constraint,
@@ -31,6 +32,7 @@ const DASH: &str = "\u{2014}";
 pub fn sheet(state: &TuiState, width: u16, final_frame: bool) -> Sheet {
     let mut sheet = table_sheet(state, width, final_frame);
     sheet.head.splice(0..0, phase_lines(state, final_frame));
+    sheet.push_summary(summary_spans(state, final_frame), width);
     let footer = footer_text(state, final_frame);
     if !footer.is_empty() {
         sheet.foot.push(SheetLine::Text(footer.dim().into()));
@@ -77,6 +79,54 @@ fn phase_lines(state: &TuiState, final_frame: bool) -> Vec<SheetLine> {
         lines.push(SheetLine::blank());
     }
     lines
+}
+
+/// What the Status column says of a pruned row whose hook failed.
+const HOOK_FAILED: &str = "hook failed";
+/// A row the run ended without an outcome for.
+const UNFINISHED: &str = "unfinished";
+
+/// The counts under the table: the rows by kind, and in a phased command what
+/// became of them. Outcomes are the Status column's own words.
+fn summary_spans(state: &TuiState, final_frame: bool) -> Vec<Span<'static>> {
+    let rows = &state.live.rows;
+    let kinds = summary::kinds(rows.iter().map(|wt| wt.info.kind));
+    let mut spans: Vec<Span> = kinds.into_iter().map(Stylize::dim).collect();
+    if state.phases.is_empty() {
+        return spans;
+    }
+    let outcomes: Vec<&str> = rows
+        .iter()
+        .filter_map(|wt| match &wt.status {
+            WorktreeStatus::Done(FinalStatus::Pruned) if wt.hook_failed => Some(HOOK_FAILED),
+            WorktreeStatus::Done(status) => Some(status.word()),
+            _ => final_frame.then_some(UNFINISHED),
+        })
+        .collect();
+    let failed = FinalStatus::Failed.word();
+    let order = [
+        FinalStatus::UpToDate.word(),
+        FinalStatus::Updated.word(),
+        FinalStatus::Rebased.word(),
+        FinalStatus::Pushed.word(),
+        FinalStatus::Pruned.word(),
+        FinalStatus::Diverged.word(),
+        FinalStatus::Skipped.word(),
+        FinalStatus::Dirty.word(),
+        FinalStatus::NoPushUpstream.word(),
+        FinalStatus::Conflict.word(),
+        HOOK_FAILED,
+        failed,
+        UNFINISHED,
+    ];
+    for word in order {
+        match outcomes.iter().filter(|o| **o == word).count() {
+            0 => {}
+            n if word == failed => spans.push(format!("{n} {word}").red()),
+            n => spans.push(format!("{n} {word}").dim()),
+        }
+    }
+    spans
 }
 
 /// Build styled spans for the "Sorted by" summary (e.g., "Branch ↓, Size ↑").
@@ -1032,66 +1082,72 @@ fn render_status_cell(
             progress_span(tick, final_frame),
             format!(" {label}").yellow(),
         ])),
-        WorktreeStatus::Done(final_status) => match final_status {
-            FinalStatus::Updated => Cell::from(Line::from(Span::styled(
-                format!("{CHECKMARK} updated"),
-                Style::default().fg(Color::Green),
-            ))),
-            FinalStatus::UpToDate => Cell::from(Line::from(Span::styled(
-                format!("{CHECKMARK} up to date"),
-                Style::default().add_modifier(Modifier::DIM),
-            ))),
-            FinalStatus::Rebased => Cell::from(Line::from(Span::styled(
-                format!("{CHECKMARK} rebased"),
-                Style::default().fg(Color::Green),
-            ))),
-            FinalStatus::Conflict => Cell::from(Line::from(Span::styled(
-                format!("{CROSS} conflict"),
-                Style::default().fg(Color::Red),
-            ))),
-            FinalStatus::Diverged => Cell::from(Line::from(Span::styled(
-                format!("{SKIP} diverged"),
-                Style::default().fg(Color::Yellow),
-            ))),
-            FinalStatus::Skipped => Cell::from(Line::from(Span::styled(
-                format!("{SKIP} skipped"),
-                Style::default().fg(Color::Yellow),
-            ))),
-            FinalStatus::Dirty => Cell::from(Line::from(Span::styled(
-                format!("{SKIP} dirty"),
-                Style::default().fg(Color::Yellow),
-            ))),
-            FinalStatus::Pruned => {
-                if wt.hook_failed {
-                    Cell::from(Line::from(Span::styled(
-                        format!("{CROSS} hook failed"),
-                        Style::default().fg(Color::Red),
-                    )))
-                } else if wt.hook_warned {
-                    Cell::from(Line::from(vec![
-                        Span::styled(format!("{DASH} pruned "), Style::default().fg(Color::Red)),
-                        Span::styled("\u{26A0}", Style::default().fg(Color::Yellow)),
-                    ]))
-                } else {
-                    Cell::from(Line::from(Span::styled(
-                        format!("{DASH} pruned"),
-                        Style::default().fg(Color::Red),
-                    )))
+        WorktreeStatus::Done(final_status) => {
+            let word = final_status.word();
+            match final_status {
+                FinalStatus::Updated => Cell::from(Line::from(Span::styled(
+                    format!("{CHECKMARK} {word}"),
+                    Style::default().fg(Color::Green),
+                ))),
+                FinalStatus::UpToDate => Cell::from(Line::from(Span::styled(
+                    format!("{CHECKMARK} {word}"),
+                    Style::default().add_modifier(Modifier::DIM),
+                ))),
+                FinalStatus::Rebased => Cell::from(Line::from(Span::styled(
+                    format!("{CHECKMARK} {word}"),
+                    Style::default().fg(Color::Green),
+                ))),
+                FinalStatus::Conflict => Cell::from(Line::from(Span::styled(
+                    format!("{CROSS} {word}"),
+                    Style::default().fg(Color::Red),
+                ))),
+                FinalStatus::Diverged => Cell::from(Line::from(Span::styled(
+                    format!("{SKIP} {word}"),
+                    Style::default().fg(Color::Yellow),
+                ))),
+                FinalStatus::Skipped => Cell::from(Line::from(Span::styled(
+                    format!("{SKIP} {word}"),
+                    Style::default().fg(Color::Yellow),
+                ))),
+                FinalStatus::Dirty => Cell::from(Line::from(Span::styled(
+                    format!("{SKIP} {word}"),
+                    Style::default().fg(Color::Yellow),
+                ))),
+                FinalStatus::Pruned => {
+                    if wt.hook_failed {
+                        Cell::from(Line::from(Span::styled(
+                            format!("{CROSS} {HOOK_FAILED}"),
+                            Style::default().fg(Color::Red),
+                        )))
+                    } else if wt.hook_warned {
+                        Cell::from(Line::from(vec![
+                            Span::styled(
+                                format!("{DASH} {word} "),
+                                Style::default().fg(Color::Red),
+                            ),
+                            Span::styled("\u{26A0}", Style::default().fg(Color::Yellow)),
+                        ]))
+                    } else {
+                        Cell::from(Line::from(Span::styled(
+                            format!("{DASH} {word}"),
+                            Style::default().fg(Color::Red),
+                        )))
+                    }
                 }
+                FinalStatus::Pushed => Cell::from(Line::from(Span::styled(
+                    format!("{CHECKMARK} {word}"),
+                    Style::default().fg(Color::Green),
+                ))),
+                FinalStatus::NoPushUpstream => Cell::from(Line::from(Span::styled(
+                    format!("{SKIP} {word}"),
+                    Style::default().fg(Color::Yellow),
+                ))),
+                FinalStatus::Failed => Cell::from(Line::from(Span::styled(
+                    format!("{CROSS} {word}"),
+                    Style::default().fg(Color::Red),
+                ))),
             }
-            FinalStatus::Pushed => Cell::from(Line::from(Span::styled(
-                format!("{CHECKMARK} pushed"),
-                Style::default().fg(Color::Green),
-            ))),
-            FinalStatus::NoPushUpstream => Cell::from(Line::from(Span::styled(
-                format!("{SKIP} no remote"),
-                Style::default().fg(Color::Yellow),
-            ))),
-            FinalStatus::Failed => Cell::from(Line::from(Span::styled(
-                format!("{CROSS} failed"),
-                Style::default().fg(Color::Red),
-            ))),
-        },
+        }
     }
 }
 
@@ -2696,5 +2752,176 @@ mod tests {
             draw(&plain).trim().is_empty(),
             "a row with no operation leaves its slot blank, not shifted"
         );
+    }
+
+    // ── The summary line ────────────────────────────────────────────────
+
+    /// Rows of the given kinds and statuses, in a phased command when there
+    /// are any statuses to show.
+    fn counted(rows: Vec<(EntryKind, WorktreeStatus)>, phased: bool, size: bool) -> TuiState {
+        let infos = rows.iter().enumerate().map(|(i, (kind, _))| WorktreeInfo {
+            kind: *kind,
+            ..WorktreeInfo::empty(&format!("w{i:02}"))
+        });
+        let mut columns = vec![Column::Name];
+        if size {
+            columns.push(Column::Size);
+        }
+        let mut state = TuiState::new(
+            vec![OperationPhase::Prune; usize::from(phased)],
+            infos.collect(),
+            PathBuf::from("/tmp/test"),
+            PathBuf::from("/tmp/test"),
+            Stat::Summary,
+            0,
+            Some(columns),
+            true,
+            None,
+            None::<SortSpec>,
+            false,
+            false,
+            crate::core::worktree::info_field::FieldSet::EMPTY,
+        );
+        for (row, (_, status)) in state.live.rows.iter_mut().zip(rows) {
+            row.status = status;
+        }
+        state
+    }
+
+    fn foot(state: &TuiState, width: u16, final_frame: bool) -> Vec<String> {
+        let sheet = sheet(state, width, final_frame);
+        let start = sheet.head.len() + sheet.body.len();
+        let mut out = Vec::new();
+        sheet.print(width, &mut out).unwrap();
+        let text = console::strip_ansi_codes(std::str::from_utf8(&out).unwrap()).into_owned();
+        text.split("\r\n").skip(start).map(str::to_string).collect()
+    }
+
+    fn done(status: FinalStatus) -> (EntryKind, WorktreeStatus) {
+        (EntryKind::Worktree, WorktreeStatus::Done(status))
+    }
+
+    #[test]
+    fn a_listing_ends_with_its_rows_by_kind() {
+        let kinds = [EntryKind::Worktree, EntryKind::Worktree, EntryKind::ForgePr];
+        let rows = || kinds.map(|kind| (kind, WorktreeStatus::Idle)).to_vec();
+        let line = "2 worktrees \u{b7} 1 open PR";
+        assert_eq!(
+            foot(&counted(rows(), false, false), 80, true),
+            ["", line, ""]
+        );
+        // A size total sits between the blank line and the counts.
+        let with_total = foot(&counted(rows(), false, true), 80, true);
+        assert_eq!(with_total[0], "");
+        assert!(with_total[1].ends_with("<1K"), "{with_total:?}");
+        assert_eq!(with_total[2..], [line, ""]);
+    }
+
+    #[test]
+    fn an_operation_ends_with_what_became_of_its_rows() {
+        let mut state = counted(
+            vec![
+                done(FinalStatus::Failed),
+                done(FinalStatus::UpToDate),
+                done(FinalStatus::Pruned),
+                done(FinalStatus::UpToDate),
+                done(FinalStatus::Pruned),
+                (
+                    EntryKind::LocalBranch,
+                    WorktreeStatus::Done(FinalStatus::Pruned),
+                ),
+                (EntryKind::Worktree, WorktreeStatus::Idle),
+                (
+                    EntryKind::Worktree,
+                    WorktreeStatus::Active("pruning".into()),
+                ),
+                (
+                    EntryKind::Worktree,
+                    WorktreeStatus::Throttled("held".into()),
+                ),
+            ],
+            true,
+            false,
+        );
+        state.live.rows[4].hook_failed = true;
+        // A row can finish with a hook that failed without being pruned.
+        state.live.rows[1].hook_failed = true;
+        let so_far = "8 worktrees \u{b7} 1 branch \u{b7} 2 up to date \u{b7} 2 pruned \u{b7} 1 hook failed \u{b7} 1 failed";
+        assert_eq!(foot(&state, 120, false)[1], so_far);
+        assert_eq!(
+            foot(&state, 120, true)[1],
+            format!("{so_far} \u{b7} 3 unfinished")
+        );
+    }
+
+    /// The Status column and the summary use the same words, for every one.
+    #[test]
+    fn every_outcome_is_counted_in_the_status_columns_words() {
+        use FinalStatus::*;
+        let all = [
+            UpToDate,
+            Updated,
+            Rebased,
+            Pushed,
+            Pruned,
+            Diverged,
+            Skipped,
+            Dirty,
+            NoPushUpstream,
+            Conflict,
+            Failed,
+        ];
+        for status in all {
+            let state = counted(vec![done(status.clone())], true, false);
+            let line = &foot(&state, 80, true)[1];
+            assert_eq!(*line, format!("1 worktree \u{b7} 1 {}", status.word()));
+            let mut out = Vec::new();
+            sheet(&state, 80, true).print(80, &mut out).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(out.matches(status.word()).count(), 2, "{status:?}: {out}");
+        }
+    }
+
+    #[test]
+    fn only_failed_stands_out_in_the_summary() {
+        let rows = vec![
+            done(FinalStatus::UpToDate),
+            done(FinalStatus::Conflict),
+            done(FinalStatus::Failed),
+        ];
+        for span in summary_spans(&counted(rows, true, false), true) {
+            let red = span.style.fg == Some(Color::Red);
+            let dim = span.style.add_modifier.contains(Modifier::DIM);
+            let failed = span.content == "1 failed";
+            assert_eq!((red, dim), (failed, !failed), "{span:?}");
+        }
+    }
+
+    /// Cut off at the edge it would lose its end, which is where failures are.
+    #[test]
+    fn a_summary_that_does_not_fit_breaks_between_counts() {
+        let rows = vec![done(FinalStatus::UpToDate), done(FinalStatus::Failed)];
+        let state = counted(rows, true, false);
+        assert_eq!(
+            foot(&state, 37, true)[1..],
+            ["2 worktrees \u{b7} 1 up to date \u{b7} 1 failed", ""]
+        );
+        assert_eq!(
+            foot(&state, 36, true)[1..],
+            ["2 worktrees \u{b7} 1 up to date", "1 failed", ""]
+        );
+        assert_eq!(
+            foot(&state, 12, true)[1..],
+            ["2 worktrees", "1 up to date", "1 failed", ""]
+        );
+    }
+
+    #[test]
+    fn the_verbose_footer_comes_after_the_summary() {
+        let mut state = counted(vec![done(FinalStatus::UpToDate)], true, false);
+        state.show_hook_sub_rows = true;
+        let foot = foot(&state, 80, true);
+        assert_eq!(foot[..2], ["", "1 worktree \u{b7} 1 up to date"]);
+        assert!(foot[2].starts_with(" inflight"), "{foot:?}");
     }
 }

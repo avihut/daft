@@ -133,7 +133,8 @@ exits immediately.
 
 On a terminal, progress is a table that follows the rows being worked on until
 you scroll it with the arrow keys or j/k, PgUp/PgDn, or g/G. However the run
-ends, the whole table is then printed as ordinary output.
+ends, the whole table is then printed as ordinary output, with a count of
+what became of its rows, for example 60 worktrees · 57 up to date · 1 failed.
 
 For fine-grained control over either phase, use `daft prune` and `daft update`
 separately.

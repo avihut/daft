@@ -111,7 +111,8 @@ destroys nothing — which is why `-y` is rejected without `--purge`.
 
 On a terminal, progress is a table that follows the rows being worked on. It
 scrolls when it is [longer than the
-terminal](./daft-list.md#long-tables), and is printed in full when the run ends.
+terminal](./daft-list.md#long-tables), and is printed in full when the run ends,
+with [a count of what became of its rows](./daft-list.md#row-counts).
 `Ctrl+C` starts nothing new, prints the table as it stands, and exits with 130;
 a row that was being worked on shows `⊘ interrupted`.
 

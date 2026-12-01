@@ -37,7 +37,8 @@ def main():
     if not left.endswith(b"\n"):
         sys.exit(f"the prompt would share the last line: {left[-60:]!r}")
     text = CSI.sub(b"", left).decode("utf-8", "replace")
-    sys.stdout.write(text.replace("\r\n", "\n"))
+    # A table's own \r, and the one a cooked terminal adds.
+    sys.stdout.write(text.replace("\r", ""))
 
 
 if __name__ == "__main__":

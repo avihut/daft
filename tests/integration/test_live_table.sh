@@ -77,15 +77,25 @@ sys.exit(any("⠀" <= c <= "⣿" for c in sys.stdin.read()) is False)' <<<"$out"
     fi
 }
 
+# The print ended with this line of counts.
+_lt_assert_summary() {
+    if [[ "$(tail -n 1 <<<"$LT_PRINTED")" != "$1" ]]; then
+        log_error "expected the last line to be '$1', got:"
+        tail -n 3 <<<"$LT_PRINTED"
+        return 1
+    fi
+}
+
 test_live_table_list_prints_every_row_and_the_total() {
     _lt_repo "lt-list" || return 1
     local log="$TEMP_BASE_DIR/lt-list.log"
     _lt_pty "$log" daft list --columns +size || return 1
     _lt_assert_printed "$log" 24 || return 1
-    if ! tail -n 4 <<<"$LT_PRINTED" | grep -qE '[0-9][BKMG]'; then
+    if ! tail -n 2 <<<"$LT_PRINTED" | grep -qE '[0-9][BKMG]'; then
         log_error "the size total is missing after the rows"
         return 1
     fi
+    _lt_assert_summary "31 worktrees"
 }
 
 test_live_table_list_prints_every_row_on_ctrl_c_and_esc() {
@@ -110,6 +120,7 @@ test_live_table_sync_prints_every_row() {
     local log="$TEMP_BASE_DIR/lt-sync.log" screen
     _lt_pty "$log" daft sync || return 1
     _lt_assert_printed "$log" 24 || return 1
+    _lt_assert_summary "31 worktrees · 1 up to date · 30 skipped" || return 1
     # -v used to reserve 16 lines per worktree, at any height.
     for screen in 24 60; do
         _lt_pty --size "${screen}x80" "$log" daft sync -v || return 1
@@ -122,6 +133,7 @@ test_live_table_prune_prints_every_row() {
     local log="$TEMP_BASE_DIR/lt-prune.log" screen
     _lt_pty "$log" daft prune || return 1
     _lt_assert_printed "$log" 24 || return 1
+    _lt_assert_summary "31 worktrees · 31 up to date" || return 1
     for screen in 24 60; do
         _lt_pty --size "${screen}x80" "$log" daft prune -v || return 1
         _lt_assert_printed "$log" "$screen" || return 1
@@ -136,6 +148,10 @@ test_live_table_clone_prints_every_row_without_bars() {
     done
     _lt_pty "$log" daft clone --layout contained "$remote" "${args[@]}" || return 1
     _lt_assert_printed "$log" 24 || return 1
+    if ! grep -qx "30 worktrees · 30 updated" <<<"$LT_PRINTED"; then
+        log_error "the summary is missing under clone's table"
+        return 1
+    fi
 }
 
 test_live_table_repo_remove_prints_every_row() {
@@ -145,6 +161,10 @@ test_live_table_repo_remove_prints_every_row() {
     cd "$root/.." || return 1
     _lt_pty "$log" daft repo remove --purge --force "$root" || return 1
     _lt_assert_printed "$log" 24 || return 1
+    if ! grep -qx "31 worktrees · 31 pruned" <<<"$LT_PRINTED"; then
+        log_error "the summary is missing under repo remove's table"
+        return 1
+    fi
 }
 
 test_live_table_repo_list_prints_every_row_and_the_total() {
@@ -157,10 +177,54 @@ test_live_table_repo_list_prints_every_row_and_the_total() {
     done
     _lt_pty "$log" env DAFT_DATA_DIR="$iso" daft repo list --columns +size || return 1
     _lt_assert_printed "$log" 24 r || return 1
-    if ! tail -n 4 <<<"$LT_PRINTED" | grep -qE '[0-9][BKMG]'; then
+    _lt_assert_summary "30 repositories" || return 1
+    if ! tail -n 2 <<<"$LT_PRINTED" | grep -qE '[0-9][BKMG]'; then
         log_error "the size total is missing after the rows"
         return 1
     fi
+}
+
+# The static tables end with the same counts, but only in a terminal.
+test_live_table_static_tables_end_with_counts_in_a_terminal() {
+    _lt_repo "lt-static" || return 1
+    local log="$TEMP_BASE_DIR/lt-static.log" iso="$TEMP_BASE_DIR/lt-static-catalog" seen args
+    mkdir -p "$iso" || return 1
+    # The last non-blank line, without its colors.
+    last() { sed -E $'s/\x1b\\[[0-9;?]*[a-zA-Z]//g; s/\r//g' "$1" | grep -v '^ *$' | tail -n 1; }
+    expect_last() {
+        _lt_pty "$log" env DAFT_NO_LIVE=1 DAFT_DATA_DIR="$iso" "${@:2}" || return 1
+        seen=$(last "$log")
+        if [[ "$seen" != "$1" ]]; then
+            log_error "${*:2}: expected the last line to be '$1', got '$seen'"
+            return 1
+        fi
+    }
+    expect_last " 31 worktrees" daft list || return 1
+    expect_last " 31 worktrees" daft list --columns +size || return 1
+    git branch -q topic || return 1
+    expect_last " 31 worktrees · 3 branches" daft list -b || return 1
+    expect_last " 1 repository" daft repo list || return 1
+    expect_last " 1 repository" daft repo list --columns +size || return 1
+    expect_last " 1 repository · 31 worktrees" daft repo list -w || return 1
+    git init -q ../../lt-static-other || return 1
+    DAFT_DATA_DIR="$iso" daft repo add "$PWD/../../lt-static-other" >/dev/null 2>&1 || return 1
+    DAFT_DATA_DIR="$iso" daft repo remove lt-static-other >/dev/null 2>&1 || return 1
+    expect_last " 1 repository · 1 removed" daft repo list --all || return 1
+
+    # Nothing is added for a reader that isn't a person.
+    for args in "list" "list --columns +size" "repo list" "repo list -w"; do
+        if DAFT_DATA_DIR="$iso" daft $args 2>/dev/null | grep -qE '[0-9] (worktree|repositor)'; then
+            log_error "daft $args: counts in piped output"
+            return 1
+        fi
+    done
+    for args in "list --format json" "repo list --format json"; do
+        _lt_pty "$log" env DAFT_DATA_DIR="$iso" daft $args || return 1
+        if grep -qE '[0-9] (worktree|repositor)' "$log"; then
+            log_error "daft $args: counts in structured output"
+            return 1
+        fi
+    done
 }
 
 # Ctrl-C on the commands that delete or create worktrees. The ^S that follows
@@ -302,6 +366,7 @@ run_live_table_tests() {
     run_test "live_table_clone_prints_every_row_without_bars" test_live_table_clone_prints_every_row_without_bars
     run_test "live_table_repo_remove_prints_every_row" test_live_table_repo_remove_prints_every_row
     run_test "live_table_repo_list_prints_every_row_and_the_total" test_live_table_repo_list_prints_every_row_and_the_total
+    run_test "live_table_static_tables_end_with_counts_in_a_terminal" test_live_table_static_tables_end_with_counts_in_a_terminal
     run_test "live_table_prune_starts_nothing_after_ctrl_c" test_live_table_prune_starts_nothing_after_ctrl_c
     run_test "live_table_repo_remove_starts_nothing_after_ctrl_c" test_live_table_repo_remove_starts_nothing_after_ctrl_c
     run_test "live_table_repo_remove_keeps_what_a_killed_git_left" test_live_table_repo_remove_keeps_what_a_killed_git_left
