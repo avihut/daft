@@ -534,7 +534,7 @@ fn ref_commit_info(reference: &mut gix::Reference<'_>) -> RefInfo {
         Ok(id) => id.detach(),
         Err(_) => return empty(),
     };
-    let repo = reference.repo;
+    let repo = reference.repo();
     let object = match repo.find_object(id) {
         Ok(o) => o,
         Err(_) => return empty(),

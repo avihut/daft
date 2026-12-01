@@ -165,7 +165,8 @@ impl Snapshot {
         let is_dir = |p: &&PathBuf| root.join(p).symlink_metadata().is_ok_and(|m| m.is_dir());
         left.extend(changed.iter().filter(is_dir).cloned());
         for path in untracked(&self.worktree)?.split(|byte| *byte == 0) {
-            let path = gix::path::from_byte_slice(path.strip_suffix(b"/").unwrap_or_default());
+            let path = gix::path::from_byte_slice(path.strip_suffix(b"/").unwrap_or_default())
+                .expect("well-formed UTF-8 on windows");
             let repo = self.worktree.join(path);
             // A worktree of this repository is in the source, and not of it.
             if !path.as_os_str().is_empty()
@@ -459,14 +460,19 @@ pub fn is_dirty(dir: &Path) -> Result<bool> {
 
 /// A path as git prints it.
 fn to_path(name: &[u8]) -> PathBuf {
-    gix::path::from_byte_slice(name).into()
+    gix::path::from_byte_slice(name)
+        .expect("well-formed UTF-8 on windows")
+        .into()
 }
 
 /// `paths` as git reads them.
 fn joined<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Vec<u8> {
     let mut joined = Vec::new();
     for path in paths {
-        joined.extend_from_slice(&gix::path::into_bstr(path.as_path()));
+        joined.extend_from_slice(
+            &gix::path::into_bstr(path.as_path())
+                .expect("prefix path doesn't contain ill-formed UTF-8"),
+        );
         joined.push(0);
     }
     joined
