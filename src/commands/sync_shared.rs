@@ -45,7 +45,7 @@ pub fn execute_prune_task(
     merged_witness: &Arc<dyn crate::core::worktree::ports::ForgeMergedWitness>,
     interrupt: Option<&Arc<crate::git::cancel::CancelFlag>>,
 ) -> (TaskStatus, TaskMessage) {
-    let git = GitCommand::new(false);
+    let git = GitCommand::new(false).with_interrupt(interrupt);
     let ctx = prune::PruneContext {
         git: &git,
         project_root: project_root.to_path_buf(),
@@ -274,13 +274,14 @@ pub fn run_fetch_phase(
     tx: &std::sync::mpsc::Sender<DagEvent>,
     remote: &str,
     cancel: Option<&std::sync::Arc<crate::git::cancel::CancelFlag>>,
+    interrupt: Option<&std::sync::Arc<crate::git::cancel::CancelFlag>>,
 ) -> bool {
     let _ = tx.send(DagEvent::TaskStarted {
         phase: OperationPhase::Fetch,
         branch_name: String::new(),
     });
 
-    let mut fetch_git = GitCommand::new(false);
+    let mut fetch_git = GitCommand::new(false).with_interrupt(interrupt);
     if let Some(cancel) = cancel {
         fetch_git = fetch_git.with_cancel(std::sync::Arc::clone(cancel));
     }
@@ -469,6 +470,7 @@ pub fn execute_remove_worktree_task(
             interrupt.hold_if_cancelled();
         }
     };
+    hold();
     let label = entry.branch.clone().unwrap_or_else(|| "(detached)".into());
     let source_worktree = main_worktree_path.unwrap_or(&target.project_root);
 
@@ -484,16 +486,7 @@ pub fn execute_remove_worktree_task(
     );
 
     hold();
-    let outcome = remove_repo::remove_worktree_filesystem(target, &entry.path, |git| {
-        hold();
-        // The interrupt kills git as well, which is no reason to delete the
-        // directory some other way. Git can be gone before the flag is set.
-        anyhow::ensure!(
-            interrupt.is_none() || git.code().is_some(),
-            "git worktree remove was killed"
-        );
-        Ok(())
-    });
+    let outcome = remove_repo::remove_worktree_filesystem(target, &entry.path, interrupt);
     if let Err(e) = outcome {
         return (
             TaskStatus::Failed,
@@ -516,8 +509,11 @@ pub fn execute_remove_worktree_task(
 }
 
 /// Execute the terminal `RemoveBare` task.
-pub fn execute_remove_bare_task(target: &RepoTarget) -> (TaskStatus, TaskMessage) {
-    match remove_repo::remove_bare_directory(target) {
+pub fn execute_remove_bare_task(
+    target: &RepoTarget,
+    interrupt: Option<&crate::git::cancel::CancelFlag>,
+) -> (TaskStatus, TaskMessage) {
+    match remove_repo::remove_bare_directory(target, interrupt) {
         Ok(()) => (TaskStatus::Succeeded, TaskMessage::Removed),
         Err(e) => (
             TaskStatus::Failed,

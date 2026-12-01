@@ -213,11 +213,12 @@ pub fn dispose(
                 return Disposition::Declined;
             }
             Err(e) => {
+                git.settle();
                 crate::log_debug!("{DECLINED}: could not check for changes: {e}");
                 return Disposition::Declined;
             }
         }
-        if has_populated_submodules(worktree_path) {
+        if has_populated_submodules(git, worktree_path) {
             crate::log_debug!("{DECLINED}: worktree contains a populated submodule");
             return Disposition::Declined;
         }
@@ -237,6 +238,7 @@ pub fn dispose(
     let dest = trash.join(entry_name(worktree_path));
     let sidecar = origin_sidecar(&dest);
 
+    git.hold_if_interrupted();
     // Write the guard *before* the rename, so that every moment in which the
     // tree is in the trash without git having disowned it is a moment in which
     // reapers can see that it must not be touched.
@@ -272,6 +274,7 @@ pub fn dispose(
         return Disposition::Declined;
     }
 
+    git.hold_if_interrupted();
     // Git has disowned the path. Dropping the sidecar is the commit point:
     // from here the entry is ordinary garbage and any reaper may take it.
     //
@@ -298,20 +301,21 @@ pub fn dispose(
 ///
 /// Fails closed. An unreadable or malformed `.gitmodules` reports `true`, which
 /// costs a fast path and never a worktree.
-fn has_populated_submodules(worktree_path: &Path) -> bool {
+fn has_populated_submodules(git: &GitCommand, worktree_path: &Path) -> bool {
     if !worktree_path.join(".gitmodules").exists() {
         return false;
     }
-    let output = crate::utils::git_command_at(worktree_path)
-        .args([
-            "config",
-            "--file",
-            ".gitmodules",
-            "--get-regexp",
-            r"^submodule\..*\.path$",
-        ])
-        .stderr(std::process::Stdio::null())
-        .output();
+    let output = git.output(
+        crate::utils::git_command_at(worktree_path)
+            .args([
+                "config",
+                "--file",
+                ".gitmodules",
+                "--get-regexp",
+                r"^submodule\..*\.path$",
+            ])
+            .stderr(std::process::Stdio::null()),
+    );
     let Ok(output) = output else {
         return true;
     };
@@ -716,6 +720,62 @@ mod tests {
         entry
     }
 
+    /// Once the run is interrupted no removal begins: the rename is the first
+    /// step of one, and no git is asked before it when the removal is forced.
+    #[test]
+    fn nothing_is_moved_into_the_trash_after_an_interrupt() {
+        let disposed = |interrupted: bool, wait: u64| {
+            let tmp = tempfile::tempdir().unwrap();
+            let worktree = tmp.path().join("wt");
+            std::fs::create_dir(&worktree).unwrap();
+            std::fs::write(worktree.join(".git"), "gitdir: nowhere").unwrap();
+            let flag = std::sync::Arc::new(crate::git::cancel::CancelFlag::new());
+            if interrupted {
+                flag.escalate();
+            }
+            let (path, git_dir) = (worktree.clone(), tmp.path().join(".git"));
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let git = GitCommand::new(true).with_interrupt(Some(&flag));
+                let _ = tx.send(dispose(&git, &git_dir, &path, true));
+            });
+            let answer = rx.recv_timeout(std::time::Duration::from_secs(wait));
+            let trash = std::fs::read_dir(trash_dir(&tmp.path().join(".git")));
+            let trashed = trash.map_or(0, |entries| entries.count());
+            (answer.ok(), worktree.exists(), trashed)
+        };
+        // Git knows nothing of it: moved aside, and put back.
+        assert_eq!(disposed(false, 30), (Some(Disposition::Declined), true, 0));
+        assert_eq!(disposed(true, 1), (None, true, 0));
+    }
+
+    /// A status that failed is not answered with the ordinary removal while
+    /// the interrupt that killed it can still be on its way.
+    #[test]
+    fn a_failed_status_waits_for_the_interrupt_that_may_have_caused_it() {
+        let declined = |interrupted: bool, wait: u64| {
+            let tmp = tempfile::tempdir().unwrap();
+            let worktree = tmp.path().join("wt");
+            std::fs::create_dir(&worktree).unwrap();
+            std::fs::write(worktree.join(".git"), "gitdir: nowhere").unwrap();
+            let flag = std::sync::Arc::new(crate::git::cancel::CancelFlag::new());
+            let late = std::sync::Arc::clone(&flag);
+            let git_dir = tmp.path().join(".git");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let git = GitCommand::new(true).with_interrupt(Some(&flag));
+                let _ = tx.send(dispose(&git, &git_dir, &worktree, false));
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if interrupted {
+                late.escalate();
+            }
+            rx.recv_timeout(std::time::Duration::from_secs(wait)).ok()
+        };
+        assert_eq!(declined(false, 30), Some(Disposition::Declined));
+        assert_eq!(declined(true, 3), None);
+    }
+
     #[test]
     fn trash_lives_under_the_git_dir() {
         let dir = trash_dir(Path::new("/repo/.git"));
@@ -961,7 +1021,10 @@ mod tests {
     #[test]
     fn a_worktree_without_gitmodules_has_no_submodules() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(!has_populated_submodules(tmp.path()));
+        assert!(!has_populated_submodules(
+            &GitCommand::new(true),
+            tmp.path()
+        ));
     }
 
     /// Git's refusal is keyed on a gitlink whose directory is checked out, so
@@ -971,7 +1034,10 @@ mod tests {
     fn a_declared_but_uninitialized_submodule_does_not_block_the_fast_path() {
         let tmp = tempfile::tempdir().unwrap();
         declare_submodule(tmp.path(), "vendor/lib", false);
-        assert!(!has_populated_submodules(tmp.path()));
+        assert!(!has_populated_submodules(
+            &GitCommand::new(true),
+            tmp.path()
+        ));
     }
 
     /// This is the case git dies on with "working trees containing submodules
@@ -981,7 +1047,7 @@ mod tests {
     fn a_populated_submodule_blocks_the_fast_path() {
         let tmp = tempfile::tempdir().unwrap();
         declare_submodule(tmp.path(), "vendor/lib", true);
-        assert!(has_populated_submodules(tmp.path()));
+        assert!(has_populated_submodules(&GitCommand::new(true), tmp.path()));
     }
 
     /// A `.gitmodules` git cannot parse is a question we could not answer, and
@@ -990,7 +1056,7 @@ mod tests {
     fn an_unparseable_gitmodules_fails_closed() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".gitmodules"), "[submodule \"s\"\n\tpath\n").unwrap();
-        assert!(has_populated_submodules(tmp.path()));
+        assert!(has_populated_submodules(&GitCommand::new(true), tmp.path()));
     }
 
     #[test]

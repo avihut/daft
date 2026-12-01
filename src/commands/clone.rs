@@ -1042,6 +1042,7 @@ fn create_satellite_worktrees(
                 &worktree_path,
                 &bare_params.remote_name,
                 settings.checkout_upstream,
+                None,
                 &mut sink,
             )
         };
@@ -1471,6 +1472,7 @@ fn create_satellite_worktrees_tui(
                     worktree_path,
                     &shared_remote_name,
                     shared_checkout_upstream,
+                    Some(&orch_interrupt),
                     &mut sink,
                 )
             };

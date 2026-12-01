@@ -1,7 +1,7 @@
 use super::render;
 use super::state::TuiState;
 use super::window::{Scroll, Sheet, paint};
-use crate::core::worktree::sync_dag::{DagEvent, TaskStatus};
+use crate::core::worktree::sync_dag::{DagEvent, TaskMessage, TaskStatus};
 use crate::git::cancel::CancelFlag;
 use crate::output::deferred_warn::{self, LiveRegionGuard};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -435,13 +435,24 @@ impl LiveScreen for TuiState {
     }
 
     fn counts_after_cancel(event: &DagEvent) -> bool {
-        matches!(
-            event,
+        match event {
+            DagEvent::TaskStarted { .. } => true,
+            // Not every success is something done: a prune that was kept from
+            // removing a worktree, by a git that died, reports one too.
             DagEvent::TaskCompleted {
-                status: TaskStatus::Succeeded,
-                ..
+                status, message, ..
+            } => {
+                use TaskMessage::{
+                    Deferred, NoActionNeeded, SkippedDirty, SkippedRefined, SkippedUnmerged,
+                };
+                *status == TaskStatus::Succeeded
+                    && !matches!(
+                        message,
+                        NoActionNeeded | Deferred | SkippedDirty | SkippedRefined | SkippedUnmerged
+                    )
             }
-        )
+            _ => false,
+        }
     }
 
     fn on_tick(&mut self, render_start_elapsed: Duration) {
@@ -1172,6 +1183,30 @@ mod tests {
         }
     }
 
+    /// What `sync` and `clone` had finished is an outcome as well.
+    #[test]
+    fn whatever_was_really_done_counts_after_a_cancel() {
+        for message in [
+            TaskMessage::Ok("Fast-forward".into()),
+            TaskMessage::UpToDate,
+            TaskMessage::Pushed,
+            TaskMessage::Created,
+            TaskMessage::BaseCreated,
+            TaskMessage::Removed,
+        ] {
+            let counts = |status| {
+                TuiState::counts_after_cancel(&DagEvent::TaskCompleted {
+                    phase: OperationPhase::Update,
+                    branch_name: "w01".into(),
+                    status,
+                    message: message.clone(),
+                })
+            };
+            assert!(counts(TaskStatus::Succeeded), "{message:?}");
+            assert!(!counts(TaskStatus::Cancelled), "{message:?}");
+        }
+    }
+
     /// A removal that finished as the Ctrl-C landed is reported as what it
     /// is, not as interrupted: its report may still be queued.
     #[test]
@@ -1181,8 +1216,8 @@ mod tests {
         let screen = Screen::new(60, 10);
         let (tx, rx) = mpsc::channel();
         let interrupt = Arc::new(CancelFlag::new());
-        let mut state = table(vec![OperationPhase::Prune], 2, 0);
-        for row in &mut state.live.rows {
+        let mut state = table(vec![OperationPhase::Prune], 3, 0);
+        for row in &mut state.live.rows[..2] {
             row.status = crate::output::tui::WorktreeStatus::Active("pruning".into());
         }
         let completed = |name: &str, status, message| DagEvent::TaskCompleted {
@@ -1197,9 +1232,24 @@ mod tests {
             TaskMessage::Removed,
         ))
         .unwrap();
-        let killed = TaskMessage::Failed("killed".into());
-        tx.send(completed("w02", TaskStatus::Failed, killed))
-            .unwrap();
+        // What prune reports of a removal that its git's death cut short.
+        let nothing_done = [
+            (TaskStatus::Failed, TaskMessage::Failed("killed".into())),
+            (TaskStatus::Succeeded, TaskMessage::NoActionNeeded),
+            (TaskStatus::Succeeded, TaskMessage::SkippedUnmerged),
+            (TaskStatus::Succeeded, TaskMessage::SkippedDirty),
+            (TaskStatus::Succeeded, TaskMessage::SkippedRefined),
+            (TaskStatus::Succeeded, TaskMessage::Deferred),
+        ];
+        for (status, message) in nothing_done {
+            tx.send(completed("w02", status, message)).unwrap();
+        }
+        // Begun as the Ctrl-C landed: not waiting any more.
+        tx.send(DagEvent::TaskStarted {
+            phase: OperationPhase::Prune,
+            branch_name: "w03".into(),
+        })
+        .unwrap();
         interrupt.soft_escalate_once();
         // The producer is gone, which would otherwise read as a run that ended.
         drop(tx);
@@ -1213,6 +1263,7 @@ mod tests {
         let row = |name: &str| text.lines().find(|l| l.contains(name)).unwrap().to_string();
         assert!(row("w01").contains("pruned"), "{text}");
         assert!(row("w02").contains("interrupted"), "{text}");
+        assert!(row("w03").contains("interrupted"), "{text}");
     }
 
     /// The same when the interrupt lands mid-frame, with the executor's

@@ -128,8 +128,10 @@ impl GitCommand {
             cmd.arg("--prune");
         }
 
+        self.hold_if_interrupted();
         let output = cancel::output_with_cancel(&mut cmd, self.cancel_flag())
             .context("Failed to execute git fetch command")?;
+        self.hold_if_killed(output.status);
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

@@ -90,8 +90,8 @@ impl GitCommand {
 
         cmd.arg(branch);
 
-        let output = cmd
-            .output()
+        let output = self
+            .output(&mut cmd)
             .context("Failed to execute git branch command")?;
 
         if !output.status.success() {
@@ -122,8 +122,8 @@ impl GitCommand {
 
         cmd.arg(branch);
 
-        let output = cmd
-            .output()
+        let output = self
+            .output(&mut cmd)
             .context("Failed to execute git checkout command")?;
 
         if !output.status.success() {

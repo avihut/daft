@@ -876,7 +876,7 @@ fn run_tui(
 
     let orchestrator_handle = std::thread::spawn(move || {
         // ── Phase 1: Fetch ─────────────────────────────────────────────
-        if !sync_shared::run_fetch_phase(&tx, &orch_settings.remote, Some(&orch_cancel)) {
+        if !sync_shared::run_fetch_phase(&tx, &orch_settings.remote, Some(&orch_cancel), None) {
             return;
         }
 

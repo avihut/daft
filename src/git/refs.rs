@@ -29,9 +29,8 @@ impl GitCommand {
 
     /// Resolve a ref to its SHA. Returns the full commit hash.
     pub fn rev_parse(&self, rev: &str) -> Result<String> {
-        let output = Command::new("git")
-            .args(["rev-parse", rev])
-            .output()
+        let output = self
+            .output(Command::new("git").args(["rev-parse", rev]))
             .context("Failed to execute git rev-parse command")?;
 
         if !output.status.success() {
@@ -115,9 +114,8 @@ impl GitCommand {
 
     /// Check if `commit` is an ancestor of `target` using merge-base.
     pub fn merge_base_is_ancestor(&self, commit: &str, target: &str) -> Result<bool> {
-        let output = Command::new("git")
-            .args(["merge-base", "--is-ancestor", commit, target])
-            .output()
+        let output = self
+            .output(Command::new("git").args(["merge-base", "--is-ancestor", commit, target]))
             .context("Failed to execute git merge-base command")?;
 
         Ok(output.status.success())
@@ -129,9 +127,8 @@ impl GitCommand {
     /// (unrelated histories — `git merge-base` exits 1 with no output).
     /// Any other failure (bad revision, not a repository, ...) is an error.
     pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
-        let output = Command::new("git")
-            .args(["merge-base", a, b])
-            .output()
+        let output = self
+            .output(Command::new("git").args(["merge-base", a, b]))
             .context("Failed to execute git merge-base command")?;
 
         if !output.status.success() {
@@ -159,15 +156,17 @@ impl GitCommand {
     /// deliberately left unreferenced, and `git gc` sweeps it with other
     /// unreachable objects.
     pub fn commit_tree(&self, tree: &str, parent: &str, message: &str) -> Result<String> {
-        let output = Command::new("git")
-            .args(["commit-tree", tree, "-p", parent, "-m", message])
-            .env("GIT_AUTHOR_NAME", "daft")
-            .env("GIT_AUTHOR_EMAIL", "daft@localhost")
-            .env("GIT_AUTHOR_DATE", "1970-01-01T00:00:00+0000")
-            .env("GIT_COMMITTER_NAME", "daft")
-            .env("GIT_COMMITTER_EMAIL", "daft@localhost")
-            .env("GIT_COMMITTER_DATE", "1970-01-01T00:00:00+0000")
-            .output()
+        let output = self
+            .output(
+                Command::new("git")
+                    .args(["commit-tree", tree, "-p", parent, "-m", message])
+                    .env("GIT_AUTHOR_NAME", "daft")
+                    .env("GIT_AUTHOR_EMAIL", "daft@localhost")
+                    .env("GIT_AUTHOR_DATE", "1970-01-01T00:00:00+0000")
+                    .env("GIT_COMMITTER_NAME", "daft")
+                    .env("GIT_COMMITTER_EMAIL", "daft@localhost")
+                    .env("GIT_COMMITTER_DATE", "1970-01-01T00:00:00+0000"),
+            )
             .context("Failed to execute git commit-tree command")?;
 
         if !output.status.success() {
@@ -184,9 +183,8 @@ impl GitCommand {
     /// Lines prefixed with `-` indicate patches already upstream.
     /// Lines prefixed with `+` indicate patches NOT upstream.
     pub fn cherry(&self, upstream: &str, branch: &str) -> Result<String> {
-        let output = Command::new("git")
-            .args(["cherry", upstream, branch])
-            .output()
+        let output = self
+            .output(Command::new("git").args(["cherry", upstream, branch]))
             .context("Failed to execute git cherry command")?;
 
         if !output.status.success() {
@@ -214,8 +212,8 @@ impl GitCommand {
     /// tree hash is what actually proves the merge, so a non-UTF-8 filename
     /// must not turn the probe into an error.
     pub fn first_parent_commits(&self, base: &str, target: &str) -> Result<Vec<FirstParentCommit>> {
-        let output = Command::new("git")
-            .args([
+        let output = self
+            .output(Command::new("git").args([
                 "log",
                 "--first-parent",
                 "--diff-merges=first-parent",
@@ -224,8 +222,7 @@ impl GitCommand {
                 "--format=%x00%H %T %P",
                 "--name-only",
                 &format!("{base}..{target}"),
-            ])
-            .output()
+            ]))
             .context("Failed to execute git log command")?;
 
         if !output.status.success() {
@@ -247,9 +244,8 @@ impl GitCommand {
     /// probe only ever adds merged verdicts, so collapsing them fails toward
     /// "not merged".
     pub fn merge_tree_write_tree(&self, base_commit: &str, branch: &str) -> Result<Option<String>> {
-        let output = Command::new("git")
-            .args(["merge-tree", "--write-tree", base_commit, branch])
-            .output()
+        let output = self
+            .output(Command::new("git").args(["merge-tree", "--write-tree", base_commit, branch]))
             .context("Failed to execute git merge-tree command")?;
 
         if !output.status.success() {
@@ -268,9 +264,8 @@ impl GitCommand {
     /// both sides of the comparison go through the same substitution, so a
     /// non-UTF-8 path still matches itself.
     pub fn diff_name_only(&self, from: &str, to: &str) -> Result<Vec<String>> {
-        let output = Command::new("git")
-            .args(["diff", "--name-only", "--no-renames", from, to])
-            .output()
+        let output = self
+            .output(Command::new("git").args(["diff", "--name-only", "--no-renames", from, to]))
             .context("Failed to execute git diff command")?;
 
         if !output.status.success() {

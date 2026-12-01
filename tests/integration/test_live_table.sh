@@ -312,8 +312,166 @@ test_live_table_repo_remove_starts_nothing_after_ctrl_c() {
     fi
 }
 
-# A git that dies of the interrupt before daft has noticed it. Deleting the
-# directory by hand is for a git that refused, not for one that was killed.
+# A git that the interrupt reaches first: every one of a kind that runs dies of
+# it, and daft gets the signal half a second later. Workers that take the death
+# for an answer have that long to try another way, or to go on to the next
+# worktree; whatever they begin then runs the real git, and is written down.
+# Usage: _lt_dying_git <dir> <what its arguments contain> <signal>
+_lt_dying_git() {
+    local dir="$1" what="$2" signal="$3"
+    mkdir -p "$dir" || return 1
+    cat >"$dir/git" <<SHIM
+#!/bin/sh
+case "\$*" in *"$what"*)
+    # The table's own columns ask for the status first.
+    seen="$dir/seen-\$(basename "\$PWD")"
+    if [ "$what" = "status --porcelain" ] && mkdir "\$seen" 2>/dev/null; then
+        :
+    elif [ -e "$dir/fired" ] && [ "$what" = "worktree remove" ]; then
+        echo "\$*" >>"$dir/late"
+    else
+        sleep 0.5
+        if mkdir "$dir/fired" 2>/dev/null; then
+            (sleep 0.5; kill -$signal \$PPID) >/dev/null 2>&1 &
+        fi
+        kill -$signal \$\$
+    fi ;;
+esac
+exec "$(command -v git)" "\$@"
+SHIM
+    chmod +x "$dir/git"
+}
+
+# Run daft with that git, and leave its exit code in LT_RC.
+# Usage: _lt_dead_git_run <git dir> <log> <command...>
+_lt_dead_git_run() {
+    local bin="$1" log="$2"
+    shift 2
+    LT_RC=0
+    _lt_pty --size 24x160 "$log" env PATH="$bin:$PATH" "$@" || LT_RC=$?
+    if [[ ! -e "$bin/fired" ]]; then
+        log_error "the interrupt was never sent: the test proves nothing"
+        return 1
+    fi
+    sleep 1
+    if [[ -s "$bin/late" ]]; then
+        log_error "a removal began after the interrupt:"
+        head -3 "$bin/late"
+        return 1
+    fi
+    _lt_assert_printed "$log" 24
+}
+
+_lt_assert_rc() {
+    if [[ $LT_RC -ne $1 ]]; then
+        log_error "expected exit $1, got $LT_RC"
+        return 1
+    fi
+}
+
+# Usage: _lt_assert_nothing_late <root>
+_lt_assert_nothing_late() {
+    local root="$1" branch kept=0
+    # In place, or moved aside under its guard, as when daft dies on the spot.
+    for branch in $(_lt_branches); do
+        [[ -e "$root/$branch/README.md" ]] && kept=$((kept + 1))
+    done
+    kept=$((kept + $(find "$root/.git/.daft/trash" -mindepth 2 -maxdepth 2 -name README.md 2>/dev/null | wc -l)))
+    if [[ $kept -ne $LT_ROWS ]]; then
+        log_error "$kept of $LT_ROWS worktrees are still there"
+        return 1
+    fi
+    if ! grep -q "⊘ interrupted" <<<"$LT_PRINTED" || ! grep -q "waiting" <<<"$LT_PRINTED" ||
+        grep -E ' w[0-9][0-9] ' <<<"$LT_PRINTED" | grep -qvE '^(⊘ interrupted|waiting) '; then
+        log_error "the rows don't say that nothing became of them:"
+        grep -E ' w[0-9][0-9] ' <<<"$LT_PRINTED" | grep -vE '^(⊘ interrupted|waiting) ' | head -3
+        return 1
+    fi
+}
+
+test_live_table_prune_stops_at_a_git_the_interrupt_killed() {
+    _lt_repo "lt-prune-dead" || return 1
+    local root log="$TEMP_BASE_DIR/lt-prune-dead.log" branch rc=0
+    root=$(cd .. && pwd)
+    for branch in $(_lt_branches); do
+        git branch -q -u "origin/$branch" "$branch" || return 1
+        git push -q origin --delete "$branch" || return 1
+    done
+    _lt_dying_git "$root/../bin" "worktree remove" INT || return 1
+    _lt_dead_git_run "$root/../bin" "$log" daft prune || return 1
+    _lt_assert_nothing_late "$root" || return 1
+    _lt_assert_rc 130
+}
+
+# A check that the interrupt killed says nothing of the worktree.
+test_live_table_prune_takes_no_answer_from_a_killed_status() {
+    _lt_repo "lt-prune-status" || return 1
+    local root log="$TEMP_BASE_DIR/lt-prune-status.log" branch
+    root=$(cd .. && pwd)
+    for branch in $(_lt_branches); do
+        git branch -q -u "origin/$branch" "$branch" || return 1
+        git push -q origin --delete "$branch" || return 1
+    done
+    _lt_dying_git "$root/../bin" "status --porcelain" HUP || return 1
+    _lt_dead_git_run "$root/../bin" "$log" daft prune || return 1
+    if grep -E ' w[0-9][0-9] ' <<<"$LT_PRINTED" | grep -q "up to date"; then
+        log_error "a row was called up to date after the interrupt:"
+        grep "up to date" <<<"$LT_PRINTED" | head -3
+        return 1
+    fi
+    for branch in $(_lt_branches); do
+        if [[ ! -e "$root/$branch/README.md" ]] &&
+            grep -qE "^waiting .* $branch " <<<"$LT_PRINTED"; then
+            log_error "$branch is gone, and its row says waiting"
+            return 1
+        fi
+    done
+    _lt_assert_rc 129
+}
+
+# After the table closes prune removes the worktree it was run in. A signal
+# there kills daft on the spot, as it did before daft handled it.
+test_live_table_prune_dies_of_a_signal_after_the_table() {
+    _lt_repo "lt-prune-after" || return 1
+    local root log="$TEMP_BASE_DIR/lt-prune-after.log" bin rc=0
+    root=$(cd .. && pwd)
+    bin="$root/../bin"
+    git branch -q -u origin/w30 w30 && git push -q origin --delete w30 || return 1
+    mkdir -p "$bin" || return 1
+    printf '#!/bin/sh\ncase "$*" in *"worktree remove"*) echo x >>"%s/fired"; kill -INT $PPID; sleep 2; exit 1 ;; esac\nexec "%s" "$@"\n' \
+        "$bin" "$(command -v git)" >"$bin/git"
+    chmod +x "$bin/git"
+    cd "$root/w30" || return 1
+    _lt_pty --size 24x160 "$log" env PATH="$bin:$PATH" daft prune || rc=$?
+    cd "$root/master" || return 1
+    if [[ $(wc -l <"$bin/fired" 2>/dev/null || echo 0) -ne 1 ]]; then
+        log_error "removals begun: $(wc -l <"$bin/fired" 2>/dev/null), expected the one that sends the signal"
+        return 1
+    fi
+    # 254: -SIGINT, where an exit of daft's own would be 130.
+    if [[ $rc -ne 254 ]]; then
+        log_error "daft was expected to die of the signal, and exited with $rc"
+        return 1
+    fi
+    if ! ls -d "$root"/.git/.daft/trash/w30-*/README.md >/dev/null 2>&1; then
+        log_error "the worktree is not in the trash, where dying left it"
+        return 1
+    fi
+}
+
+test_live_table_repo_remove_stops_at_a_git_the_interrupt_killed() {
+    _lt_repo "lt-remove-dead" || return 1
+    local root log="$TEMP_BASE_DIR/lt-remove-dead.log" rc=0
+    root=$(cd .. && pwd)
+    _lt_dying_git "$root/../bin" "worktree remove" INT || return 1
+    cd "$root/.." || return 1
+    _lt_dead_git_run "$root/../bin" "$log" daft repo remove --purge -y "$root" || return 1
+    _lt_assert_nothing_late "$root" || return 1
+    _lt_assert_rc 130
+}
+
+# Deleting the directory by hand is for a git that refused, not for one that was
+# killed, whatever killed it.
 test_live_table_repo_remove_keeps_what_a_killed_git_left() {
     _lt_repo "lt-remove-killed" || return 1
     local root log="$TEMP_BASE_DIR/lt-remove-killed.log" bin="$PWD/../../bin" branch rc=0
@@ -369,6 +527,10 @@ run_live_table_tests() {
     run_test "live_table_static_tables_end_with_counts_in_a_terminal" test_live_table_static_tables_end_with_counts_in_a_terminal
     run_test "live_table_prune_starts_nothing_after_ctrl_c" test_live_table_prune_starts_nothing_after_ctrl_c
     run_test "live_table_repo_remove_starts_nothing_after_ctrl_c" test_live_table_repo_remove_starts_nothing_after_ctrl_c
+    run_test "live_table_prune_stops_at_a_git_the_interrupt_killed" test_live_table_prune_stops_at_a_git_the_interrupt_killed
+    run_test "live_table_prune_takes_no_answer_from_a_killed_status" test_live_table_prune_takes_no_answer_from_a_killed_status
+    run_test "live_table_prune_dies_of_a_signal_after_the_table" test_live_table_prune_dies_of_a_signal_after_the_table
+    run_test "live_table_repo_remove_stops_at_a_git_the_interrupt_killed" test_live_table_repo_remove_stops_at_a_git_the_interrupt_killed
     run_test "live_table_repo_remove_keeps_what_a_killed_git_left" test_live_table_repo_remove_keeps_what_a_killed_git_left
     run_test "live_table_clone_creates_nothing_after_ctrl_c" test_live_table_clone_creates_nothing_after_ctrl_c
 }

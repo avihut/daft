@@ -699,7 +699,7 @@ fn run_sequential(
         crate::hooks::trust_skip::flush_pending_notice(&target.bare_git_dir, &mut notice_output);
     }
 
-    let (bare_status, bare_msg) = execute_remove_bare_task(target);
+    let (bare_status, bare_msg) = execute_remove_bare_task(target, None);
     let bare_line = match &bare_msg {
         TaskMessage::Removed => "removed".to_string(),
         TaskMessage::Failed(e) => e.clone(),
@@ -920,7 +920,8 @@ fn run_tui(
                         (s, m, outcomes.clone())
                     }
                     TaskId::RemoveBare => {
-                        let (s, m) = execute_remove_bare_task(&target_for_tasks);
+                        let (s, m) =
+                            execute_remove_bare_task(&target_for_tasks, Some(&interrupt_for_tasks));
                         (s, m, outcomes.clone())
                     }
                     _ => (

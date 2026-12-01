@@ -16,6 +16,8 @@
 //!   default hard exit — the force-quit escape hatch.
 //! - With no behavior installed, Ctrl-C exits with the conventional
 //!   `130` (128 + SIGINT).
+//! - After [`disarm`] it kills daft in the handler itself, until a behavior is
+//!   installed again.
 //!
 //! `daft exec` renders the plan-execute timeline (which arms the region's own
 //! collapse behavior here), so it routes its two-stage Ctrl-C through this
@@ -27,6 +29,11 @@
 //! (cooperative cancellation flags) and never render a timeline, so the
 //! dispatcher and those handlers never manage the same invocation.
 
+#[cfg(unix)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::sync::{Mutex, OnceLock};
 
 type Behavior = Box<dyn FnOnce() + Send + 'static>;
@@ -34,7 +41,33 @@ type Behavior = Box<dyn FnOnce() + Send + 'static>;
 static SLOT: Mutex<Option<Behavior>> = Mutex::new(None);
 static INSTALLED: OnceLock<()> = OnceLock::new();
 
+/// Set while a signal kills daft on the spot (see [`disarm`]).
+#[cfg(unix)]
+static DISARMED: std::sync::LazyLock<Arc<AtomicBool>> = std::sync::LazyLock::new(Arc::default);
+
+/// Whether anything in this process has handled Ctrl-C so far.
+pub fn is_installed() -> bool {
+    INSTALLED.get().is_some()
+}
+
+/// Let a signal kill daft on the spot, as before anything armed a behavior,
+/// until something does. For a command that goes on to delete things after the
+/// phase that was armed: the dispatcher is a thread, and until it has run, a
+/// git that died of the same signal reads as an answer.
+pub fn disarm() {
+    clear_behavior();
+    #[cfg(unix)]
+    for signal in crate::git::cancel::INTERRUPTS {
+        let disarmed = Arc::clone(&DISARMED);
+        let _ = signal_hook::flag::register_conditional_default(signal as i32, disarmed);
+    }
+    #[cfg(unix)]
+    DISARMED.store(true, Ordering::SeqCst);
+}
+
 fn ensure_installed() {
+    #[cfg(unix)]
+    DISARMED.store(false, Ordering::SeqCst);
     INSTALLED.get_or_init(|| {
         // Best-effort: if another component already owns the process handler
         // (daft exec's cancel flag), keep today's behavior — the slot simply

@@ -1110,6 +1110,7 @@ fn remove_worktree(
             }
             Ok(false) => {}
             Err(e) => {
+                ctx.git.settle();
                 sink.on_warning(&format!(
                     "Skipping {branch_name}: failed to check for uncommitted changes: {e} (use --force to override)"
                 ));
@@ -1118,6 +1119,7 @@ fn remove_worktree(
         }
     }
 
+    ctx.git.hold_if_interrupted();
     // Cancel any running background jobs for this worktree (best-effort).
     cancel_background_jobs_for_worktree(branch_name, sink);
 

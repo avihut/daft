@@ -140,9 +140,9 @@ impl Scroll {
     pub fn key(&mut self, code: KeyCode) {
         self.offset = match code {
             KeyCode::Up | KeyCode::Char('k') => self.offset.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.offset + 1,
+            KeyCode::Down | KeyCode::Char('j') => self.offset.saturating_add(1),
             KeyCode::PageUp => self.offset.saturating_sub(self.page),
-            KeyCode::PageDown => self.offset + self.page,
+            KeyCode::PageDown => self.offset.saturating_add(self.page),
             KeyCode::Char('g') => 0,
             // The next frame stops it at the last page.
             KeyCode::Char('G') => usize::MAX - self.page,
@@ -449,6 +449,22 @@ mod tests {
         ] {
             scroll.key(key);
             assert_eq!(rows(&shown(&mut scroll, 10))[0], first, "after {key:?}");
+        }
+    }
+
+    /// Keys that arrive between two frames add up before the window is fitted.
+    #[test]
+    fn paging_past_the_end_between_frames_stays_at_the_end() {
+        for key in [KeyCode::PageDown, KeyCode::Down] {
+            let mut scroll = Scroll::default();
+            shown(&mut scroll, 20);
+            scroll.key(KeyCode::Char('G'));
+            let end = shown(&mut scroll, 20);
+            scroll.key(KeyCode::Char('G'));
+            for _ in 0..50 {
+                scroll.key(key);
+            }
+            assert_eq!(shown(&mut scroll, 20), end, "{key:?}");
         }
     }
 

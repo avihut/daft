@@ -33,7 +33,12 @@ On `prune`, `clone -b … -b …` and `repo remove --purge`, with a slow hook:
 - [x] `Ctrl-C` prints the table, with `⊘ interrupted` on the rows being worked
       on and `waiting` on the rest, and exits with 130
 - [x] No worktree is removed or created after it, and no hook starts
-- [x] `kill -TERM` and `kill -HUP` do the same
+- [x] `kill -TERM` and `kill -HUP` do the same, and exit with 143 and 129
+- [x] A git that the interrupt kills is no answer: `prune` leaves the worktree
+      it was removing in `.git/.daft/trash/` with its `.origin` guard, or in
+      place, and `repo remove --purge` begins no other removal
+- [x] Ctrl-C while `prune` removes the worktree it was run in, after the table,
+      kills it on the spot as before
 - [x] Afterwards `stty -a` has `icanon isig echo`, and the cursor is shown
 
 ## Summary line

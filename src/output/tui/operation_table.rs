@@ -19,7 +19,7 @@ use crate::{
     output::tui::state::{GovernorSummary, HookSummaryEntry},
 };
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{path::PathBuf, sync::mpsc};
 
 /// Configuration for a TUI table operation.
@@ -100,6 +100,10 @@ struct Interruptible {
     flag: Arc<CancelFlag>,
     keys_paused: Arc<AtomicBool>,
     has_keys: bool,
+    /// The number of the signal that ended the run.
+    ended_by: Arc<AtomicUsize>,
+    /// Nothing handled Ctrl-C before this table did.
+    was_unhandled: bool,
     _echo: term_guard::EchoCtlGuard,
 }
 
@@ -109,6 +113,7 @@ impl Interruptible {
         let keys_paused = Arc::new(AtomicBool::new(false));
         let has_keys = term_guard::begin_key_input(Arc::clone(&keys_paused));
         let on_interrupt = Arc::clone(&flag);
+        let was_unhandled = !crate::interrupt::is_installed();
         crate::interrupt::set_behavior(move || {
             on_interrupt.soft_escalate_once();
             // A second one doesn't wait for the print.
@@ -119,9 +124,11 @@ impl Interruptible {
             });
         });
         Self {
+            ended_by: flag.cancel_on_signals(),
             flag,
             keys_paused,
             has_keys,
+            was_unhandled,
             _echo: echo,
         }
     }
@@ -132,10 +139,15 @@ impl Interruptible {
     fn finish(self) {
         crate::interrupt::clear_behavior();
         term_guard::end_key_input();
-        let flag = Arc::clone(&self.flag);
+        let (flag, ended_by) = (Arc::clone(&self.flag), Arc::clone(&self.ended_by));
+        let was_unhandled = self.was_unhandled;
         drop(self);
+        if was_unhandled {
+            crate::interrupt::disarm();
+        }
+        // Only now: whatever came before this is in the flag.
         if flag.is_cancelled() {
-            std::process::exit(130);
+            std::process::exit(128 + ended_by.load(Ordering::SeqCst) as i32);
         }
     }
 }
