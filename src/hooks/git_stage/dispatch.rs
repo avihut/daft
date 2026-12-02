@@ -572,6 +572,9 @@ mod tests {
         // let the executor load its own, which found no `daft.yml` and
         // concluded no hook was defined — a takeover that installed cleanly,
         // reported the right source, and gated nothing.
+
+        // The job runs, and the executor records it in the coordinator store.
+        let _state = crate::store::paths::IsolatedStateDir::new();
         let tmp = tempdir().unwrap();
         let root = tmp.path().join("repo");
         fs::create_dir_all(root.join(".git")).unwrap();
@@ -629,6 +632,9 @@ mod tests {
     #[test]
     #[serial]
     fn the_kill_switch_stands_every_stage_down() {
+        // The `DAFT_HOOKS=1` pass reaches the trust gate, which records the
+        // untrusted skip in the coordinator store.
+        let _state = crate::store::paths::IsolatedStateDir::new();
         let tmp = tempdir().unwrap();
         let root = tmp.path().join("repo");
         fs::create_dir_all(root.join(".git")).unwrap();
@@ -716,6 +722,8 @@ mod tests {
     #[test]
     #[serial]
     fn a_background_job_cannot_buy_its_way_past_a_gate() {
+        // The job runs inline, and the executor records it in the coordinator store.
+        let _state = crate::store::paths::IsolatedStateDir::new();
         let tmp = tempdir().unwrap();
         let root = tmp.path().join("repo");
         fs::create_dir_all(root.join(".git")).unwrap();
