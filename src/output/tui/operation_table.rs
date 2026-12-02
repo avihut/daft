@@ -107,6 +107,20 @@ struct Interruptible {
     _echo: term_guard::EchoCtlGuard,
 }
 
+/// A second interrupt doesn't wait for the print, unless it is the first one
+/// arriving again: a hangup can reach daft from the kernel and from the shell
+/// a few milliseconds apart, and the print takes about as long.
+fn arm_hard_exit(first: std::time::Instant) {
+    crate::interrupt::set_behavior(move || {
+        if first.elapsed() < std::time::Duration::from_millis(500) {
+            return arm_hard_exit(first);
+        }
+        term_guard::restore_active_termios();
+        let _ = crossterm::execute!(std::io::stderr(), crossterm::cursor::Show);
+        std::process::exit(130);
+    });
+}
+
 impl Interruptible {
     fn arm(flag: Arc<CancelFlag>) -> Self {
         let echo = term_guard::EchoCtlGuard::new();
@@ -116,12 +130,7 @@ impl Interruptible {
         let was_unhandled = !crate::interrupt::is_installed();
         crate::interrupt::set_behavior(move || {
             on_interrupt.soft_escalate_once();
-            // A second one doesn't wait for the print.
-            crate::interrupt::set_behavior(|| {
-                term_guard::restore_active_termios();
-                let _ = crossterm::execute!(std::io::stderr(), crossterm::cursor::Show);
-                std::process::exit(130);
-            });
+            arm_hard_exit(std::time::Instant::now());
         });
         Self {
             ended_by: flag.cancel_on_signals(),

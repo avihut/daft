@@ -313,7 +313,8 @@ test_live_table_repo_remove_starts_nothing_after_ctrl_c() {
 }
 
 # A git that the interrupt reaches first: every one of a kind that runs dies of
-# it, and daft gets the signal half a second later. Workers that take the death
+# it, and daft gets the signal half a second later, twice in a row, as a
+# hangup can arrive (from the kernel and from the shell). Workers that take the death
 # for an answer have that long to try another way, or to go on to the next
 # worktree; whatever they begin then runs the real git, and is written down.
 # Usage: _lt_dying_git <dir> <what its arguments contain> <signal>
@@ -332,7 +333,7 @@ case "\$*" in *"$what"*)
     else
         sleep 0.5
         if mkdir "$dir/fired" 2>/dev/null; then
-            (sleep 0.5; kill -$signal \$PPID) >/dev/null 2>&1 &
+            (sleep 0.5; kill -$signal \$PPID; sleep 0.001; kill -$signal \$PPID) >/dev/null 2>&1 &
         fi
         { date +%s.%N; grep -E '^Sig(Ign|Blk)' /proc/\$\$/status 2>/dev/null; } >>"$dir/deaths"
         kill -$signal \$\$
