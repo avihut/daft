@@ -29,10 +29,15 @@ bun = "1.4.5"
 # program — bunx respects its shebang. Pinned, so it bypasses the age gate.
 node = "26.13.1"
 bat = "0.26.1"
-# neovim: the vfox:mise-plugins/vfox-neovim backend does not record a
-# concrete version in mise.lock — it stays "stable". Leave the tag-based
-# selector. Weekly mise-tool-updates.yml refreshes the install.
-neovim = "stable"
+# neovim: opens test plans in the sandbox's `test-plan` helper
+# (mise-tasks/sandbox/_default runs `mise which nvim`). Pinned to a release on
+# the aqua backend so mise.lock records that release's own URLs and checksums.
+# The old `neovim = "stable"` (vfox backend) locked the moving `stable` tag, so
+# every neovim release broke `mise install --locked` (#1083). The backend
+# prefix is load-bearing: mise-tool-updates.yml's `--exclude neovim` does not
+# match "aqua:neovim/neovim", so the daily job bumps and re-locks it like any
+# other pin, after the 7d cooldown.
+"aqua:neovim/neovim" = "0.12.6"
 # cargo-cooldown: optional supply-chain guard. Wraps `cargo
 # build|check|test|run|update` to refuse package versions younger than the
 # window in cooldown.toml. Doesn't gate `cargo add` directly — pair it with
