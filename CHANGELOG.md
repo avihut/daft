@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.28.4](https://github.com/avihut/daft/compare/v1.28.3...v1.28.4) - 2026-12-02
+
+
+### Bug Fixes
+
+- **carry**: Apply first and clear the source last (#1086)
+- **output**: Print live tables in full and count the worktrees (#1084)
 ## [1.28.3](https://github.com/avihut/daft/compare/v1.28.2...v1.28.3) - 2026-11-30
 
 
