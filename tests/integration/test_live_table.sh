@@ -328,12 +328,13 @@ case "\$*" in *"$what"*)
     if [ "$what" = "status --porcelain" ] && mkdir "\$seen" 2>/dev/null; then
         :
     elif [ -e "$dir/fired" ] && [ "$what" = "worktree remove" ]; then
-        echo "\$*" >>"$dir/late"
+        echo "\$(date +%s.%N) \$*" >>"$dir/late"
     else
         sleep 0.5
         if mkdir "$dir/fired" 2>/dev/null; then
             (sleep 0.5; kill -$signal \$PPID) >/dev/null 2>&1 &
         fi
+        { date +%s.%N; grep -E '^Sig(Ign|Blk)' /proc/\$\$/status 2>/dev/null; } >>"$dir/deaths"
         kill -$signal \$\$
     fi ;;
 esac
@@ -347,24 +348,46 @@ SHIM
 _lt_dead_git_run() {
     local bin="$1" log="$2"
     shift 2
-    LT_RC=0
+    LT_RC=0 LT_BIN="$bin" LT_LOG="$log"
     _lt_pty --size 24x160 "$log" env PATH="$bin:$PATH" "$@" || LT_RC=$?
     if [[ ! -e "$bin/fired" ]]; then
         log_error "the interrupt was never sent: the test proves nothing"
+        _lt_dump
         return 1
     fi
     sleep 1
     if [[ -s "$bin/late" ]]; then
         log_error "a removal began after the interrupt:"
-        head -3 "$bin/late"
+        _lt_dump
         return 1
     fi
-    _lt_assert_printed "$log" 24
+    _lt_assert_printed "$log" 24 || {
+        _lt_dump
+        return 1
+    }
+}
+
+# What a failed run with a dying git looked like: what CI keeps of it.
+_lt_dump() {
+    echo "  exit $LT_RC; this shell: $(grep -E '^Sig(Ign|Blk)' /proc/$$/status 2>/dev/null | tr '\n' ' ')"
+    if [[ -e "$LT_BIN/fired" ]]; then
+        echo "  fired: $(stat -c %.9Y "$LT_BIN/fired" 2>/dev/null || stat -f %Fm "$LT_BIN/fired")"
+    fi
+    sed 's/^/  died: /' "$LT_BIN/deaths" 2>/dev/null | head -24
+    sed 's/^/  late: /' "$LT_BIN/late" 2>/dev/null | head -5
+    python3 - "$LT_LOG" <<'PY'
+import sys
+log = open(sys.argv[1], "rb").read()
+erase = log.rfind(b"\x1b[2K")
+print("  after the last erase:", repr(log[erase : erase + 600]))
+print("  the end:", repr(log[-1500:]))
+PY
 }
 
 _lt_assert_rc() {
     if [[ $LT_RC -ne $1 ]]; then
         log_error "expected exit $1, got $LT_RC"
+        _lt_dump
         return 1
     fi
 }
@@ -417,6 +440,7 @@ test_live_table_prune_takes_no_answer_from_a_killed_status() {
     if grep -E ' w[0-9][0-9] ' <<<"$LT_PRINTED" | grep -q "up to date"; then
         log_error "a row was called up to date after the interrupt:"
         grep "up to date" <<<"$LT_PRINTED" | head -3
+        _lt_dump
         return 1
     fi
     for branch in $(_lt_branches); do
