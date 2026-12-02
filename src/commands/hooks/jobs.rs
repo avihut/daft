@@ -2933,15 +2933,12 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn list_all_repo_hashes_filters_non_uuid_dirs() {
-        use tempfile::TempDir;
-
-        let tmp = TempDir::new().unwrap();
-        // DAFT_STATE_DIR is process-global; lib.rs tests also mutate it.
-        // The #[serial] attribute above prevents cross-test interference.
-        unsafe {
-            std::env::set_var("DAFT_STATE_DIR", tmp.path());
-        }
-        let jobs_dir = tmp.path().join("jobs");
+        // Points DAFT_STATE_DIR at a tempdir and puts back whatever was set
+        // before when dropped, even if an assertion fails. Clearing the
+        // variable instead would drop an outer override for every test that
+        // runs after this one in the same process.
+        let _state = crate::store::paths::IsolatedStateDir::new();
+        let jobs_dir = crate::daft_state_dir().unwrap().join("jobs");
         std::fs::create_dir_all(&jobs_dir).unwrap();
 
         // One valid UUID-named dir, one legacy 16-hex-char name.
@@ -2951,10 +2948,6 @@ mod tests {
 
         let hashes = list_all_repo_hashes().unwrap();
         assert_eq!(hashes, vec![uuid_name.to_string()]);
-
-        unsafe {
-            std::env::remove_var("DAFT_STATE_DIR");
-        }
     }
 
     #[test]
