@@ -82,8 +82,6 @@ pub struct SandboxResult {
     /// Directory to cd into after the operation.
     pub cd_target: PathBuf,
     pub git_dir: PathBuf,
-    pub stash_applied: bool,
-    pub stash_conflict: bool,
     pub post_hook_outcome: HookOutcome,
 }
 
@@ -521,7 +519,11 @@ fn create_sandbox(
     ))));
     sink.on_plan(PlanCommit::new(plan_rows));
 
-    let stash_created = stash_if_carry(should_carry, git, sink)?;
+    // Where the changes come from, while we are still there
+    let cwd = get_current_directory()?;
+    let in_worktree = git.rev_parse_is_inside_work_tree().unwrap_or(false);
+    let carry_source = (should_carry && in_worktree).then(|| cwd.clone());
+    let carry_source = carry_source.and_then(|dir| super::dirty_source(dir, sink));
 
     // Pre-create hook, with the branchless context: DAFT_BRANCH_NAME is
     // empty and the pinned commit carries the identity.
@@ -540,7 +542,6 @@ fn create_sandbox(
 
     let hook_outcome = sink.run_hook(&hook_ctx)?;
     if !hook_outcome.success && !hook_outcome.skipped {
-        restore_stash_on_failure(stash_created, git, sink);
         return Err(anyhow::anyhow!("Pre-create hook failed"));
     }
 
@@ -555,7 +556,6 @@ fn create_sandbox(
                 detail: "failed (see below)".to_string(),
             },
         );
-        restore_stash_on_failure(stash_created, git, sink);
         return Err(anyhow::anyhow!("Failed to create git worktree: {e}"));
     }
     sink.on_stage(
@@ -594,10 +594,6 @@ fn create_sandbox(
         StageEvent::Completed { annotation: None },
     );
 
-    if let Err(e) = auto_gitignore_if_needed(project_root, &worktree_path, params.layout.as_ref()) {
-        sink.on_warning(&format!("Could not update .gitignore: {e}"));
-    }
-
     sink.on_step(&format!(
         "Sandbox created at '{}' pinned at {}",
         worktree_path.display(),
@@ -607,14 +603,17 @@ fn create_sandbox(
     // would otherwise be re-resolved against the new worktree by everything
     // below (shared linking, the copy stage, DAFT_WORKTREE_PATH). See
     // `super::normalize_worktree_path`.
+    let created_at = worktree_path.clone();
     let worktree_path = super::normalize_worktree_path(worktree_path)?;
     change_directory(&worktree_path)?;
 
-    if stash_created {
-        sink.on_stage(&StepKey::new(StageId::Carry), StageEvent::Started);
+    if should_carry {
+        super::carry_into(carry_source.as_deref(), &worktree_path, &cwd, sink);
     }
-    let (stash_applied, stash_conflict) = apply_stash(stash_created, git, sink);
-    super::resolve_carry_row(should_carry, stash_created, stash_applied, sink);
+    // After the carry: this edits the source, and is not a change to carry.
+    if let Err(e) = auto_gitignore_if_needed(project_root, &created_at, params.layout.as_ref()) {
+        sink.on_warning(&format!("Could not update .gitignore: {e}"));
+    }
 
     // Visitor-config propagation, keyed by the sandbox's dirname where a
     // branch name would go. See checkout_branch.rs for the canonical audit
@@ -680,8 +679,6 @@ fn create_sandbox(
         already_existed: false,
         cd_target: get_current_directory()?,
         git_dir: git_dir.to_path_buf(),
-        stash_applied,
-        stash_conflict,
         post_hook_outcome,
     })
 }
@@ -728,8 +725,6 @@ fn navigate(
         already_existed: true,
         cd_target: get_current_directory()?,
         git_dir: git_dir.to_path_buf(),
-        stash_applied: false,
-        stash_conflict: false,
         post_hook_outcome: HookOutcome {
             success: true,
             skipped: true,
@@ -755,71 +750,6 @@ fn record_for<'a>(
 ) -> Option<&'a WorktreeIdentityRow> {
     let id = super::identity_store::worktree_id_for(path)?;
     records.get(&id)
-}
-
-/// Stash uncommitted changes when carry is on. Same contract as checkout's,
-/// minus the `CheckoutParams` coupling.
-fn stash_if_carry(
-    should_carry: bool,
-    git: &GitCommand,
-    sink: &mut impl ProgressSink,
-) -> Result<bool> {
-    let in_worktree = git.rev_parse_is_inside_work_tree().unwrap_or(false);
-    if !(should_carry && in_worktree) {
-        return Ok(false);
-    }
-    match git.has_uncommitted_changes() {
-        Ok(true) => {
-            sink.on_step("Stashing uncommitted changes...");
-            if let Err(e) = git.stash_push_with_untracked("daft: carry changes to worktree") {
-                anyhow::bail!("Failed to stash uncommitted changes: {e}");
-            }
-            Ok(true)
-        }
-        Ok(false) => {
-            sink.on_step("No uncommitted changes to carry");
-            Ok(false)
-        }
-        Err(e) => {
-            sink.on_warning(&format!("Could not check for uncommitted changes: {e}"));
-            Ok(false)
-        }
-    }
-}
-
-/// Restore stashed changes when sandbox creation fails.
-fn restore_stash_on_failure(stash_created: bool, git: &GitCommand, sink: &mut impl ProgressSink) {
-    if stash_created {
-        sink.on_step("Restoring stashed changes due to worktree creation failure...");
-        if let Err(pop_err) = git.stash_pop() {
-            sink.on_warning(&format!(
-                "Your changes are still in the stash. Run 'git stash pop' to restore them. \
-                 Error: {pop_err}"
-            ));
-        }
-    }
-}
-
-/// Apply stashed changes inside the new sandbox.
-fn apply_stash(
-    stash_created: bool,
-    git: &GitCommand,
-    sink: &mut impl ProgressSink,
-) -> (bool, bool) {
-    if !stash_created {
-        return (false, false);
-    }
-    sink.on_step("Applying stashed changes to worktree...");
-    if let Err(e) = git.stash_pop() {
-        sink.on_warning(&format!(
-            "Stash could not be applied cleanly. Resolve conflicts and run 'git stash pop'. \
-             Error: {e}"
-        ));
-        (false, true)
-    } else {
-        sink.on_step("Changes successfully applied to worktree");
-        (true, false)
-    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,52 @@
+name: daft's own .gitignore entry is not carried away
+description: >
+  #1082: in the nested layout daft adds the worktrees' directory to the source's
+  .gitignore. That happens after the carry: it is not one of the changes, and it
+  stays in the source. A clean source is not called unsaveable because the new
+  worktree lies inside it.
+
+repos:
+  - name: test-repo
+    use_fixture: standard-remote
+
+steps:
+  - name: A clean source, first worktree
+    run: |
+      set -euo pipefail
+      git-worktree-clone --layout nested $REMOTE_TEST_REPO
+      cd $WORK_DIR/test-repo
+      daft start clean
+      grep -qx ".worktrees/" .gitignore
+      [ ! -e .worktrees/clean/.gitignore ]
+    expect:
+      exit_code: 0
+      output_not_contains:
+        - "nothing daft could carry"
+
+  - name: With changes, the entry stays and only they are carried
+    run: |
+      set -euo pipefail
+      rm .gitignore
+      echo MY-WORK > main.py && echo new > mine.txt
+      daft start dirty
+      [ "$(cat .worktrees/dirty/main.py .worktrees/dirty/mine.txt | tr '\n' ' ')" = "MY-WORK new " ]
+      [ ! -e .worktrees/dirty/.gitignore ]
+      [ "$(git status --porcelain)" = "?? .gitignore" ]
+      grep -qx ".worktrees/" .gitignore
+    cwd: "$WORK_DIR/test-repo"
+    expect:
+      exit_code: 0
+
+  - name: A carried .gitignore edit, and what only it hides
+    run: |
+      set -euo pipefail
+      rm .gitignore && printf '.worktrees/\n' > .gitignore && git add .gitignore && git commit -qm ignore
+      printf '.worktrees/\nsecret\n' > .gitignore
+      echo KEEP > secret
+      daft start hides
+      [ "$(cat secret)" = KEEP ]
+      grep -qx secret .worktrees/hides/.gitignore
+      [ "$(git status --porcelain)" = "?? secret" ]
+    cwd: "$WORK_DIR/test-repo"
+    expect:
+      exit_code: 0

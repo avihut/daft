@@ -1,0 +1,128 @@
+name: Changes git can't save are not carried, and no stash is touched
+description: >
+  #1082: `git stash push` exits 0 when it saves nothing, and daft then applied
+  and dropped the top of the stack, an older stash that isn't daft's. With
+  changes only inside a submodule, or only an untracked embedded repository,
+  every carrying command leaves the stash list alone and says so.
+
+repos:
+  - name: test-repo
+    use_fixture: standard-remote
+  - name: lib
+    use_fixture: standard-remote
+
+steps:
+  - name: A clone with an older stash, and changes only inside a submodule
+    run: |
+      set -euo pipefail
+      git-worktree-clone --layout contained $REMOTE_TEST_REPO
+      cd $WORK_DIR/test-repo/main
+      git-worktree-checkout develop
+      git -c protocol.file.allow=always submodule add -q $REMOTE_LIB lib
+      git commit -qm "add lib"
+      echo changed >> lib/README.md
+      cat > $WORK_DIR/older <<OLDER
+      git stash clear
+      git checkout -q main.py
+      echo precious > main.py
+      git stash push -q -m PRECIOUS
+      OLDER
+      . $WORK_DIR/older
+      [ -n "$(git status --porcelain)" ]
+    expect:
+      exit_code: 0
+
+  - name: daft carry fails, saying why, and writes the cd target
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/older
+      rc=0; DAFT_CD_FILE=$WORK_DIR/cd daft carry develop || rc=$?
+      [ $rc -eq 1 ]
+      [ "$(git stash list --format=%gs)" = "On main: PRECIOUS" ]
+      [ -z "$(git -C ../develop status --porcelain)" ]
+      [ "$(cd "$(cat $WORK_DIR/cd)" && pwd -P)" = "$(pwd -P)" ]
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "error: There was nothing daft could carry"
+        - "submodules and embedded repositories can't be carried"
+
+  - name: daft go --carry goes on, and warns
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/older
+      daft go --carry feature/test-feature
+      [ "$(git stash list --format=%gs)" = "On main: PRECIOUS" ]
+      [ -z "$(git -C ../feature/test-feature status --porcelain)" ]
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "warning: There was nothing daft could carry"
+
+  - name: daft start goes on, and warns
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/older
+      daft start newb
+      [ "$(git stash list --format=%gs)" = "On main: PRECIOUS" ]
+      [ -z "$(git -C ../newb status --porcelain)" ]
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "warning: There was nothing daft could carry"
+
+  - name: daft start --fork --carry goes on, and warns
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/older
+      daft start --fork --carry
+      [ "$(git stash list --format=%gs)" = "On main: PRECIOUS" ]
+      ! grep -rl precious $WORK_DIR/test-repo --include=main.py
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "warning: There was nothing daft could carry"
+
+  - name: An untracked embedded repository
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/older
+      git -C lib checkout -q README.md
+      git init -q emb
+      git -C emb commit -q --allow-empty -m emb
+      rc=0; daft carry develop || rc=$?
+      [ $rc -eq 1 ]
+      [ "$(git stash list --format=%gs)" = "On main: PRECIOUS" ]
+      [ -d emb/.git ]
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "There was nothing daft could carry"
+
+  - name: With other changes, those are carried, and one line names the rest
+    run: |
+      set -euo pipefail
+      git -C ../develop reset -q --hard && rm -rf emb
+      echo changed >> lib/README.md
+      for cmd in "carry develop" "carry --copy develop" "start mixed" "go --carry parked" "start --fork --carry"; do
+        . $WORK_DIR/older
+        git -C ../develop reset -q --hard
+        echo MY-WORK > main.py
+        git show-ref -q parked || git branch parked
+        daft $cmd > $WORK_DIR/out 2>&1 || { echo "failed: $cmd"; cat $WORK_DIR/out; exit 1; }
+        [ "$(grep -c "Changes inside 'lib' can't be carried, and stayed behind." $WORK_DIR/out)" = 1 ]
+        [ "$(git stash list --format=%gs)" = "On main: PRECIOUS" ]
+        grep -q changed lib/README.md
+      done
+      git -C lib checkout -q README.md
+      echo MY-WORK > main.py && git -C ../develop reset -q --hard
+      daft carry develop > $WORK_DIR/out 2>&1
+      ! grep "stayed behind" $WORK_DIR/out
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0

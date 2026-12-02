@@ -158,8 +158,6 @@ pub struct CheckoutResult {
     pub already_existed: bool,
     /// Directory to cd into after the operation.
     pub cd_target: PathBuf,
-    pub stash_applied: bool,
-    pub stash_conflict: bool,
     pub upstream_set: bool,
     pub upstream_skipped: bool,
     pub git_dir: PathBuf,
@@ -246,8 +244,6 @@ pub fn execute(
             worktree_path: existing_path,
             already_existed: true,
             cd_target: get_current_directory()?,
-            stash_applied: false,
-            stash_conflict: false,
             upstream_set: false,
             upstream_skipped: true,
             git_dir,
@@ -286,8 +282,6 @@ pub fn execute(
             worktree_path,
             already_existed: true,
             cd_target: get_current_directory()?,
-            stash_applied: false,
-            stash_conflict: false,
             upstream_set: false,
             upstream_skipped: true,
             git_dir,
@@ -647,8 +641,11 @@ pub fn execute(
         false
     };
 
-    // Stash uncommitted changes if carry is enabled
-    let stash_created = stash_if_carry(params, git, sink)?;
+    // Where the changes come from, while we are still there
+    let cwd = get_current_directory()?;
+    let in_worktree = git.rev_parse_is_inside_work_tree().unwrap_or(false);
+    let carry_source = (should_carry && in_worktree).then(|| cwd.clone());
+    let carry_source = carry_source.and_then(|dir| super::dirty_source(dir, sink));
 
     // Run pre-create hook
     let hook_ctx = HookContext::new(
@@ -694,7 +691,6 @@ pub fn execute(
                 detail: "failed (see below)".to_string(),
             },
         );
-        restore_stash_on_failure(stash_created, git, sink);
         return Err(anyhow::anyhow!("Failed to create git worktree: {}", e).into());
     }
     sink.on_stage(
@@ -727,11 +723,6 @@ pub fn execute(
         StageEvent::Completed { annotation: None },
     );
 
-    // Auto-add worktree parent directory to .gitignore for in-repo layouts
-    if let Err(e) = auto_gitignore_if_needed(project_root, &worktree_path, params.layout.as_ref()) {
-        sink.on_warning(&format!("Could not update .gitignore: {e}"));
-    }
-
     sink.on_step(&format!(
         "Worktree created at '{}' checking out branch '{}'",
         worktree_path.display(),
@@ -745,15 +736,18 @@ pub fn execute(
     // Absolutize and lexically clean BEFORE the chdir, while the original
     // cwd is still current — see `super::normalize_worktree_path` for why
     // everything below the chdir depends on it.
+    let created_at = worktree_path.clone();
     let worktree_path = super::normalize_worktree_path(worktree_path)?;
     change_directory(&worktree_path)?;
 
-    // Apply stashed changes
-    if stash_created {
-        sink.on_stage(&StepKey::new(StageId::Carry), StageEvent::Started);
+    if should_carry {
+        super::carry_into(carry_source.as_deref(), &worktree_path, &cwd, sink);
     }
-    let (stash_applied, stash_conflict) = apply_stash(stash_created, git, sink);
-    super::resolve_carry_row(should_carry, stash_created, stash_applied, sink);
+    // Auto-add worktree parent directory to .gitignore for in-repo layouts.
+    // After the carry: this edits the source, and is not a change to carry.
+    if let Err(e) = auto_gitignore_if_needed(project_root, &created_at, params.layout.as_ref()) {
+        sink.on_warning(&format!("Could not update .gitignore: {e}"));
+    }
 
     // Set tracking: a fork PR/MR branch pulls from the PR head ref (branch
     // config written directly, since it has no refs/remotes/<remote>/<branch>
@@ -848,8 +842,6 @@ pub fn execute(
         worktree_path,
         already_existed: false,
         cd_target: get_current_directory()?,
-        stash_applied,
-        stash_conflict,
         upstream_set,
         upstream_skipped,
         git_dir,
@@ -1025,79 +1017,6 @@ fn check_branch_existence(
     let local_exists = git.show_ref_exists(&local_ref)?;
     let remote_exists = git.show_ref_exists(&remote_ref)?;
     Ok((local_exists, remote_exists))
-}
-
-/// Stash uncommitted changes if carry behavior is enabled.
-fn stash_if_carry(
-    params: &CheckoutParams,
-    git: &GitCommand,
-    sink: &mut impl ProgressSink,
-) -> Result<bool> {
-    let should_carry = if params.carry {
-        true
-    } else if params.no_carry {
-        false
-    } else {
-        params.checkout_carry
-    };
-
-    let in_worktree = git.rev_parse_is_inside_work_tree().unwrap_or(false);
-
-    if should_carry && in_worktree {
-        match git.has_uncommitted_changes() {
-            Ok(true) => {
-                sink.on_step("Stashing uncommitted changes...");
-                if let Err(e) = git.stash_push_with_untracked("daft: carry changes to worktree") {
-                    anyhow::bail!("Failed to stash uncommitted changes: {e}");
-                }
-                Ok(true)
-            }
-            Ok(false) => {
-                sink.on_step("No uncommitted changes to carry");
-                Ok(false)
-            }
-            Err(e) => {
-                sink.on_warning(&format!("Could not check for uncommitted changes: {e}"));
-                Ok(false)
-            }
-        }
-    } else {
-        Ok(false)
-    }
-}
-
-/// Restore stashed changes when worktree creation fails.
-fn restore_stash_on_failure(stash_created: bool, git: &GitCommand, sink: &mut impl ProgressSink) {
-    if stash_created {
-        sink.on_step("Restoring stashed changes due to worktree creation failure...");
-        if let Err(pop_err) = git.stash_pop() {
-            sink.on_warning(&format!(
-                "Your changes are still in the stash. Run 'git stash pop' to restore them. Error: {pop_err}"
-            ));
-        }
-    }
-}
-
-/// Apply stashed changes to the new worktree.
-fn apply_stash(
-    stash_created: bool,
-    git: &GitCommand,
-    sink: &mut impl ProgressSink,
-) -> (bool, bool) {
-    if stash_created {
-        sink.on_step("Applying stashed changes to worktree...");
-        if let Err(e) = git.stash_pop() {
-            sink.on_warning(&format!(
-                "Stash could not be applied cleanly. Resolve conflicts and run 'git stash pop'. Error: {e}"
-            ));
-            (false, true)
-        } else {
-            sink.on_step("Changes successfully applied to worktree");
-            (true, false)
-        }
-    } else {
-        (false, false)
-    }
 }
 
 /// Set upstream tracking if the setting is enabled.

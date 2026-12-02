@@ -1,0 +1,107 @@
+name: An edited or untracked pre-create hook runs only when trusted
+description: >
+  #1082: the source keeps its changes while the pre-create hook runs, so an
+  untracked or edited script hook there is the one that runs. Trust decides
+  about it as it does about any other: untrusted, nothing runs. A daft.yml is
+  read from the branch, so an untracked or edited one is never the one that
+  runs.
+
+repos:
+  - name: plain
+    use_fixture: standard-remote
+  - name: hooked
+    default_branch: main
+    branches:
+      - name: main
+        files:
+          - path: README.md
+            content: "# Hooked"
+        commits:
+          - message: "Initial commit"
+    daft_yml: |
+      hooks:
+        worktree-pre-create:
+          jobs:
+            - name: gate
+              run: echo committed yml >> "$SAW"
+
+steps:
+  - name: Clones, and edits of the hooks that each step makes anew
+    run: |
+      set -euo pipefail
+      git-worktree-clone --layout contained $REMOTE_PLAIN
+      git-worktree-clone --layout contained $REMOTE_HOOKED
+      mkdir -p hooked/main/.daft/hooks
+      printf '#!/bin/sh\necho committed script >> "$SAW"\n' > hooked/main/.daft/hooks/worktree-pre-create
+      chmod +x hooked/main/.daft/hooks/worktree-pre-create
+      git -C hooked/main add . && git -C hooked/main commit -qm script && git -C hooked/main push -q origin main
+      cat > $WORK_DIR/script <<'SCRIPT'
+      git reset -q --hard && git clean -qfd
+      mkdir -p .daft/hooks
+      printf '#!/bin/sh\necho edited script >> "$SAW"\n' > .daft/hooks/worktree-pre-create
+      chmod +x .daft/hooks/worktree-pre-create
+      SCRIPT
+      cat > $WORK_DIR/yml <<'YML'
+      git reset -q --hard && git clean -qfd
+      printf 'hooks:\n  worktree-pre-create:\n    jobs:\n      - name: gate\n        run: echo edited yml >> "$SAW"\n' > daft.yml
+      YML
+    expect:
+      exit_code: 0
+
+  - name: Untrusted, nothing runs, untracked or edited
+    run: |
+      set -euo pipefail
+      export SAW=$WORK_DIR/untrusted
+      for repo in plain hooked; do
+        for kind in script yml; do
+          cd $WORK_DIR/$repo/main
+          . $WORK_DIR/$kind
+          [ -n "$(git status --porcelain)" ]
+          daft start $repo-$kind < /dev/null
+          [ ! -e $SAW ] || { echo "$repo $kind ran"; cat $SAW; exit 1; }
+        done
+      done
+    expect:
+      exit_code: 0
+
+  - name: Trusted, an untracked script runs, and an untracked daft.yml does not
+    run: |
+      set -euo pipefail
+      daft hooks trust --force
+      . $WORK_DIR/script
+      SAW=$WORK_DIR/t1 daft start t1
+      [ "$(cat $WORK_DIR/t1)" = "edited script" ]
+      . $WORK_DIR/yml
+      SAW=$WORK_DIR/t2 daft start t2
+      [ ! -e $WORK_DIR/t2 ]
+    cwd: "$WORK_DIR/plain/main"
+    expect:
+      exit_code: 0
+
+  - name: Trusted, an edited daft.yml is not the one that runs
+    run: |
+      set -euo pipefail
+      daft hooks trust --force
+      . $WORK_DIR/yml
+      SAW=$WORK_DIR/t3 daft start t3
+      cat $WORK_DIR/t3
+      ! grep edited $WORK_DIR/t3
+      grep -q "edited yml" ../t3/daft.yml
+    cwd: "$WORK_DIR/hooked/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "committed"
+
+  - name: Trusted, an edited script runs as edited
+    run: |
+      set -euo pipefail
+      git reset -q --hard && git clean -qfd
+      git rm -q daft.yml && git commit -qm "no yml"
+      . $WORK_DIR/script
+      SAW=$WORK_DIR/t4 daft start t4 main
+      cat $WORK_DIR/t4
+      [ "$(cat $WORK_DIR/t4)" = "edited script" ]
+    cwd: "$WORK_DIR/hooked/main"
+    expect:
+      exit_code: 0

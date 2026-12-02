@@ -1,0 +1,211 @@
+name: Edits, kills and failures between daft's steps
+description: >
+  #1082: a git wrapper on PATH does something inside the run, right before or
+  after one of daft's own git steps. An edit to what is carried leaves the
+  source alone and makes the move a copy, which carry reports with exit 1. A
+  killed or interrupted daft leaves every change in a worktree, and no lock.
+
+repos:
+  - name: test-repo
+    use_fixture: standard-remote
+
+steps:
+  - name: An older stash, and a git wrapper that acts inside the run
+    run: |
+      set -euo pipefail
+      git-worktree-clone --layout contained $REMOTE_TEST_REPO
+      cd $WORK_DIR/test-repo/main
+      git-worktree-checkout develop
+      mkdir $WORK_DIR/shim
+      real=$(command -v git)
+      cat > $WORK_DIR/shim/git <<SHIM
+      #!/bin/bash
+      # WHEN=before|after  ON=<git words>  ACT=edit|fail|<signal, sent to daft>
+      args="\$*"
+      echo "\$args" >> $WORK_DIR/log
+      act() {
+        case "\$args" in *"\$ON"*) ;; *) return ;; esac
+        [ "\$ON" = "read-tree -m -u" ] && case "\$args" in *--dry-run*) return ;; esac
+        mkdir $WORK_DIR/acted 2>/dev/null || return
+        case "\$ACT" in
+          edit) echo LATER > $WORK_DIR/test-repo/main/main.py ;;
+          fail) echo "fatal: no space left" >&2; exit 128 ;;
+          halfway) rm $WORK_DIR/test-repo/main/main.py; echo "fatal: no space left" >&2; exit 128 ;;
+          *) kill -\$ACT \$PPID; sleep 0.5 ;;
+        esac
+      }
+      [ "\$WHEN" = before ] && act
+      "$real" "\$@"; rc=\$?
+      [ "\$WHEN" = after ] && act
+      exit \$rc
+      SHIM
+      chmod +x $WORK_DIR/shim/git
+      cat > $WORK_DIR/reset <<RESET
+      rm -rf $WORK_DIR/acted $WORK_DIR/log
+      git stash clear
+      for w in main develop; do
+        git -C $WORK_DIR/test-repo/\$w reset -q --hard && git -C $WORK_DIR/test-repo/\$w clean -qfd
+      done
+      echo older > main.py && git stash push -q -m OLDER
+      echo MY-WORK > main.py && echo new > mine.txt
+      RESET
+      cat > $WORK_DIR/tidy <<TIDY
+      for i in 1 2 3 4 5 6 7 8 9 10; do [ ! -e "\$(git rev-parse --git-path index.lock)" ] || sleep 0.2; done
+      [ ! -e "\$(git rev-parse --git-path index.lock)" ]
+      [ "\$(git stash list --format=%gs)" = "On main: OLDER" ]
+      TIDY
+    expect:
+      exit_code: 0
+
+  - name: An edit before the snapshot is carried
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      WHEN=before ON="stash create" ACT=edit PATH="$WORK_DIR/shim:$PATH" daft carry develop
+      [ "$(cat ../develop/main.py ../develop/mine.txt | tr '\n' ' ')" = "LATER new " ]
+      [ -z "$(git status --porcelain)" ]
+      . $WORK_DIR/tidy
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+
+  - name: An edit right after the snapshot stays in the source
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      rc=0; WHEN=after ON="stash create" ACT=edit PATH="$WORK_DIR/shim:$PATH" daft carry develop || rc=$?
+      [ $rc -eq 1 ]
+      [ "$(cat main.py mine.txt | tr '\n' ' ')" = "LATER new " ]
+      [ "$(cat ../develop/main.py ../develop/mine.txt | tr '\n' ' ')" = "MY-WORK new " ]
+      . $WORK_DIR/tidy
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "error: Changes applied to 'develop'. The source was not touched, so
+          this was a copy"
+      output_not_contains:
+        - "Done!"
+
+  - name: An edit right after the apply stays in the source
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      rc=0; DAFT_CD_FILE=$WORK_DIR/cd WHEN=after ON="stash apply" ACT=edit PATH="$WORK_DIR/shim:$PATH" daft carry develop || rc=$?
+      [ $rc -eq 1 ]
+      [ "$(cat main.py mine.txt | tr '\n' ' ')" = "LATER new " ]
+      [ "$(cd "$(cat $WORK_DIR/cd)" && pwd -P)" = "$(cd ../develop && pwd -P)" ]
+      . $WORK_DIR/tidy
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "The source was not touched, so this was a copy"
+
+  - name:
+      An edit after daft's checks, right before git's checkout, stays in the
+      source
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      rc=0; WHEN=before ON="read-tree -m -u" ACT=edit PATH="$WORK_DIR/shim:$PATH" daft carry develop || rc=$?
+      [ -d $WORK_DIR/acted ]
+      [ $rc -eq 1 ]
+      [ "$(cat main.py mine.txt | tr '\n' ' ')" = "LATER new " ]
+      . $WORK_DIR/tidy
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "it may be partly cleared"
+
+  - name:
+      start, go and --fork, edited right after the apply, warn and keep exit 0
+    run: |
+      set -euo pipefail
+      n=0
+      for cmd in "start newb" "go --carry feature/test-feature" "start --fork --carry"; do
+        . $WORK_DIR/reset
+        n=$((n + 1))
+        WHEN=after ON="stash apply" ACT=edit PATH="$WORK_DIR/shim:$PATH" daft $cmd --at $WORK_DIR/at$n > $WORK_DIR/out 2>&1
+        grep -q "warning: The changes were applied. The source was not touched, so this was a copy" $WORK_DIR/out
+        [ "$(cat main.py mine.txt | tr '\n' ' ')" = "LATER new " ]
+        [ "$(cat $WORK_DIR/at$n/main.py)" = MY-WORK ]
+        . $WORK_DIR/tidy
+      done
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+
+  - name: A clear that fails before it wrote anything says it was a copy
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      rc=0; WHEN=before ON="read-tree -m -u" ACT=fail PATH="$WORK_DIR/shim:$PATH" daft carry develop || rc=$?
+      [ $rc -eq 1 ]
+      for w in . ../develop; do
+        [ "$(cat $w/main.py $w/mine.txt | tr '\n' ' ')" = "MY-WORK new " ]
+      done
+      . $WORK_DIR/tidy
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "The source was not touched, so this was a copy"
+        - "no space left"
+      output_not_contains:
+        - "partly cleared"
+
+  - name: A clear that fails halfway does not, and the target has everything
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      rc=0; WHEN=before ON="read-tree -m -u" ACT=halfway PATH="$WORK_DIR/shim:$PATH" daft carry develop || rc=$?
+      [ $rc -eq 1 ]
+      [ "$(cat ../develop/main.py ../develop/mine.txt | tr '\n' ' ')" = "MY-WORK new " ]
+      . $WORK_DIR/tidy
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "Clearing the source failed, so it may be partly cleared"
+        - "no space left"
+      output_not_contains:
+        - "was not touched"
+
+  - name: Killed or interrupted at every step, all the work is in a worktree
+    run: |
+      set -euo pipefail
+      for signal in KILL INT TERM; do
+        for on in "stash create" "commit-tree" "stash apply" "checkout-index" "write-tree" "--dry-run" "read-tree -m -u"; do
+          case "$signal $on" in KILL*|*apply|*"-m -u") ;; *) continue ;; esac
+          . $WORK_DIR/reset
+          rc=0; WHEN=before ON="$on" ACT=$signal PATH="$WORK_DIR/shim:$PATH" daft carry develop > $WORK_DIR/out 2>&1 || rc=$?
+          [ -d $WORK_DIR/acted ] || { echo "never reached: $on"; exit 1; }
+          sleep 0.7
+          ok=
+          for w in . ../develop; do
+            [ "$(cat $w/main.py $w/mine.txt 2>/dev/null | tr '\n' ' ')" = "MY-WORK new " ] && ok=1
+          done
+          [ -n "$ok" ] || { echo "lost: $signal before $on"; exit 1; }
+          . $WORK_DIR/tidy
+        done
+      done
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+
+  - name: daft never writes to the stash list
+    run: |
+      set -euo pipefail
+      git branch parked
+      for cmd in "carry develop" "carry --copy develop" "start n1" "go --carry parked" "start --fork --carry"; do
+        . $WORK_DIR/reset
+        PATH="$WORK_DIR/shim:$PATH" daft $cmd
+        grep -q "stash apply" $WORK_DIR/log
+        ! grep -E "stash (push|pop|drop|store|save)|update-ref.*stash" $WORK_DIR/log
+        . $WORK_DIR/tidy
+      done
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0

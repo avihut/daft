@@ -14,6 +14,7 @@ pub(crate) mod process_tree;
 pub mod push_porcelain;
 mod refs;
 mod remote;
+pub mod snapshot;
 mod stash;
 mod worktree;
 pub mod worktree_state;

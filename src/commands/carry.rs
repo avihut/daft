@@ -30,6 +30,14 @@ precedence.
 
 After transferring changes, the working directory is changed to the last
 target worktree (or the only target, if just one was specified).
+
+The changes are applied to the target first, and cleared from the source
+last. The stash list is never written. If git refuses a target or reports a
+conflict, the source keeps all the changes, the target may hold part of them,
+and the exit status is 1. A move ends as a copy, with exit status 1, when git
+finds the source edited before it clears it, something else is in the way, a
+.gitattributes is gone, or a merge, rebase or similar is in progress. Changes
+inside submodules and embedded repositories stay behind, and are named.
 "#)]
 pub struct Args {
     #[arg(
@@ -85,6 +93,10 @@ pub fn run() -> Result<()> {
     render_carry_result(&result, &mut output);
     output.cd_path(&result.cd_target);
 
+    // Not an `Err`: the cd target must be written first.
+    if result.failed() {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -110,7 +122,22 @@ fn render_carry_result(result: &carry::CarryResult, output: &mut dyn Output) {
         return;
     }
 
-    if result.failures.is_empty() {
+    if result.nothing_to_carry {
+        output.error(crate::core::worktree::NOTHING_TO_CARRY);
+        return;
+    }
+
+    if let Some(left) = &result.left_behind {
+        output.warning(left);
+    }
+
+    if let Some(why) = &result.not_cleared {
+        output.error(&format!(
+            "Changes applied to '{}'. {why}\nNow in {}",
+            result.successes[0].name,
+            result.cd_target.display()
+        ));
+    } else if result.failures.is_empty() {
         if result.copy_mode {
             if result.successes.len() == 1 {
                 output.result(&format!(
@@ -137,11 +164,10 @@ fn render_carry_result(result: &carry::CarryResult, output: &mut dyn Output) {
         for failure in &result.failures {
             output.error(&format!("  {}: {}", failure.name, failure.error));
         }
-        if result.stash_preserved {
-            output.warning(&format!(
-                "Stash preserved for recovery. Now in {}",
-                result.cd_target.display()
-            ));
-        }
+        output.warning(&format!(
+            "The source still has all the changes. A target that failed may hold part of them. \
+             Now in {}",
+            result.cd_target.display()
+        ));
     }
 }

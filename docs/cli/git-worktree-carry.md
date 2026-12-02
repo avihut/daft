@@ -28,6 +28,14 @@ precedence.
 After transferring changes, the working directory is changed to the last
 target worktree (or the only target, if just one was specified).
 
+The changes are applied to the target first, and cleared from the source
+last. The stash list is never written. If git refuses a target or reports a
+conflict, the source keeps all the changes, the target may hold part of them,
+and the exit status is 1. A move ends as a copy, with exit status 1, when git
+finds the source edited before it clears it, something else is in the way, a
+.gitattributes is gone, or a merge, rebase or similar is in progress. Changes
+inside submodules and embedded repositories stay behind, and are named.
+
 ## Usage
 
 ```

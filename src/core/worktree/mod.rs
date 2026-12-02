@@ -40,6 +40,9 @@ pub mod temp_worktree;
 pub mod trash;
 pub mod warm;
 
+use crate::git::snapshot::{self, Changes, Cleared, Snapshot};
+use std::path::{Path, PathBuf};
+
 /// Configuration for worktree operations.
 #[derive(Debug, Clone)]
 pub struct WorktreeConfig {
@@ -224,33 +227,100 @@ pub(crate) fn plan_shape_from_copied(rows: &[crate::core::stage::Row]) -> Vec<St
         .collect()
 }
 
-/// Resolve the planned Carry row (#651): a clean tree resolves silently —
-/// the row vanishes — an applied stash completes, and a conflicted one
-/// fails with the recovery hint. Shared by the two creation cores, whose
-/// `apply_stash` twins keep their own (byte-pinned) step wording.
-pub(crate) fn resolve_carry_row(
-    should_carry: bool,
-    stash_created: bool,
-    stash_applied: bool,
+/// What a carry says when there are changes and git can save none of them.
+pub const NOTHING_TO_CARRY: &str = "There was nothing daft could carry. \
+     Changes inside submodules and embedded repositories can't be carried.";
+
+/// What to say about a source that was not cleared, or perhaps only partly.
+pub(crate) fn why_not_cleared(cleared: Cleared) -> Option<String> {
+    match cleared {
+        Cleared::Yes => None,
+        Cleared::Untouched(why) => Some(format!(
+            "The source was not touched, so this was a copy: {why}"
+        )),
+        Cleared::Interrupted(why) => Some(format!(
+            "Clearing the source failed, so it may be partly cleared: {why}"
+        )),
+    }
+}
+
+/// One line naming what could not be carried along with the rest, if anything.
+pub(crate) fn left_behind(snapshot: &Snapshot) -> Option<String> {
+    let left = snapshot.left_behind().unwrap_or_default();
+    let names = left.iter().take(5).map(|p| format!("'{}'", p.display()));
+    let names = names.collect::<Vec<_>>().join(", ");
+    let more = if left.len() > 5 { " and others" } else { "" };
+    (!left.is_empty())
+        .then(|| format!("Changes inside {names}{more} can't be carried, and stayed behind."))
+}
+
+/// `dir`, if it has something to carry. Asked before the new worktree exists,
+/// which can itself make the source look dirty.
+pub(crate) fn dirty_source(
+    dir: PathBuf,
+    sink: &mut impl crate::core::ProgressSink,
+) -> Option<PathBuf> {
+    match snapshot::is_dirty(&dir) {
+        Ok(true) => return Some(dir),
+        Ok(false) => sink.on_step("No uncommitted changes to carry"),
+        Err(e) => sink.on_warning(&format!("Could not check for uncommitted changes: {e:#}")),
+    }
+    None
+}
+
+/// Carry `source`'s uncommitted changes into the worktree just created, and
+/// resolve the planned Carry row (#651): nothing to carry resolves silently.
+/// Shared by the creation cores. A carry that fails is a warning: the source
+/// keeps the changes, and the worktree is there. `cwd` is where daft was started.
+pub(crate) fn carry_into(
+    source: Option<&Path>,
+    worktree: &Path,
+    cwd: &Path,
     sink: &mut impl crate::core::ProgressSink,
 ) {
     use crate::core::stage::{StageEvent, StageId, StepKey};
-    if !should_carry {
+    let row = StepKey::new(StageId::Carry);
+    let Some(source) = source else {
+        sink.on_stage(&row, StageEvent::SkippedSilent);
         return;
+    };
+    let failed = StageEvent::Failed {
+        detail: "not carried (see the warning)".to_string(),
+    };
+    let (event, warning) = match Snapshot::take(source, cwd) {
+        Ok(Changes::None) => (StageEvent::SkippedSilent, None),
+        Ok(Changes::Unsaveable) => (StageEvent::SkippedSilent, Some(NOTHING_TO_CARRY.into())),
+        Err(e) => (failed, Some(format!("The changes were not carried: {e:#}"))),
+        Ok(Changes::Taken(snapshot)) => {
+            sink.on_stage(&row, StageEvent::Started);
+            sink.on_step("Applying the changes to the worktree...");
+            match snapshot.move_to(worktree) {
+                Err(e) => (
+                    failed,
+                    Some(format!(
+                        "The changes could not be applied cleanly, and are still in '{}'. \
+                         '{}' may hold part of them: {e:#}",
+                        snapshot.worktree().display(),
+                        worktree.display()
+                    )),
+                ),
+                Ok(cleared) => {
+                    let kept = why_not_cleared(cleared);
+                    if let Some(left) = left_behind(&snapshot) {
+                        sink.on_warning(&left);
+                    }
+                    sink.on_step("Changes successfully applied to worktree");
+                    let annotation = kept.is_some().then(|| "copied (see the warning)".into());
+                    let warning = kept.map(|why| format!("The changes were applied. {why}"));
+                    (StageEvent::Completed { annotation }, warning)
+                }
+            }
+        }
+    };
+    if let Some(warning) = warning {
+        sink.on_warning(&warning);
     }
-    let carry_key = StepKey::new(StageId::Carry);
-    if !stash_created {
-        sink.on_stage(&carry_key, StageEvent::SkippedSilent);
-    } else if stash_applied {
-        sink.on_stage(&carry_key, StageEvent::Completed { annotation: None });
-    } else {
-        sink.on_stage(
-            &carry_key,
-            StageEvent::Failed {
-                detail: "stash conflicts \u{2014} run git stash pop".to_string(),
-            },
-        );
-    }
+    sink.on_stage(&row, event);
 }
 
 #[cfg(test)]

@@ -1,10 +1,11 @@
 //! Core logic for the `git-worktree-carry` command.
 //!
 //! Transfers uncommitted changes from the current worktree to one or more
-//! target worktrees via git stash.
+//! target worktrees: they are applied first, and cleared from the source last.
 
 use crate::core::ProgressSink;
 use crate::git::GitCommand;
+use crate::git::snapshot::{Changes, Snapshot, same_dir};
 use crate::utils::{change_directory, get_current_directory};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,7 @@ pub struct CarryFailure {
 }
 
 /// Result of a carry operation.
+#[derive(Default)]
 pub struct CarryResult {
     /// Targets where changes were successfully applied.
     pub successes: Vec<CarryTarget>,
@@ -43,8 +45,12 @@ pub struct CarryResult {
     pub copy_mode: bool,
     /// Path to cd into after the operation.
     pub cd_target: PathBuf,
-    /// Whether the stash was preserved (due to failures).
-    pub stash_preserved: bool,
+    /// Why a move left the changes in the source too.
+    pub not_cleared: Option<String>,
+    /// What could not be carried along with the rest, in words.
+    pub left_behind: Option<String>,
+    /// True if there are changes, but none git can save.
+    pub nothing_to_carry: bool,
     /// True if there were no changes to carry.
     pub no_changes: bool,
     /// True if no valid targets remained after resolution.
@@ -53,9 +59,19 @@ pub struct CarryResult {
     pub resolution_errors: Vec<String>,
 }
 
+impl CarryResult {
+    /// Whether something that was asked for did not happen.
+    pub fn failed(&self) -> bool {
+        !self.failures.is_empty()
+            || !self.resolution_errors.is_empty()
+            || self.not_cleared.is_some()
+            || self.nothing_to_carry
+    }
+}
+
 /// Execute the carry operation.
 ///
-/// Stashes uncommitted changes from the current worktree and applies them
+/// Snapshots uncommitted changes from the current worktree and applies them
 /// to the specified targets. Returns a structured result describing what
 /// happened, without performing any output.
 pub fn execute(
@@ -69,14 +85,9 @@ pub fn execute(
     // Check for uncommitted changes
     if !git.has_uncommitted_changes()? {
         return Ok(CarryResult {
-            successes: Vec::new(),
-            failures: Vec::new(),
-            copy_mode: false,
             cd_target: source_worktree,
-            stash_preserved: false,
             no_changes: true,
-            no_valid_targets: false,
-            resolution_errors: Vec::new(),
+            ..Default::default()
         });
     }
 
@@ -87,7 +98,7 @@ pub fn execute(
     for target in &params.targets {
         match git.resolve_worktree_path(target, project_root) {
             Ok(path) => {
-                if path == source_worktree {
+                if same_dir(&path, &source_worktree) {
                     progress
                         .on_warning(&format!("Skipping '{}': already in this worktree", target));
                     continue;
@@ -109,110 +120,84 @@ pub fn execute(
     // If there are resolution errors, bail before making changes
     if !resolution_errors.is_empty() {
         return Ok(CarryResult {
-            successes: Vec::new(),
-            failures: Vec::new(),
-            copy_mode: false,
             cd_target: source_worktree,
-            stash_preserved: false,
-            no_changes: false,
-            no_valid_targets: false,
             resolution_errors,
+            ..Default::default()
         });
     }
 
     // If no valid targets remain, exit
     if resolved_targets.is_empty() {
         return Ok(CarryResult {
-            successes: Vec::new(),
-            failures: Vec::new(),
-            copy_mode: false,
             cd_target: source_worktree,
-            stash_preserved: false,
-            no_changes: false,
             no_valid_targets: true,
-            resolution_errors: Vec::new(),
+            ..Default::default()
         });
     }
 
     // Determine copy mode: explicit --copy flag OR multiple targets
     let copy_mode = params.copy || resolved_targets.len() > 1;
 
-    // Stash the changes
-    progress.on_step("Stashing uncommitted changes...");
-    git.stash_push_with_untracked("daft: carry changes")?;
+    // Snapshot the changes; the source keeps them
+    let snapshot = match Snapshot::take(&source_worktree, &get_current_directory()?)? {
+        Changes::Taken(snapshot) => snapshot,
+        none => {
+            return Ok(CarryResult {
+                cd_target: source_worktree,
+                nothing_to_carry: matches!(none, Changes::Unsaveable),
+                no_changes: matches!(none, Changes::None),
+                ..Default::default()
+            });
+        }
+    };
 
     // Apply to each target
     let mut successes: Vec<CarryTarget> = Vec::new();
     let mut failures: Vec<CarryFailure> = Vec::new();
+    let mut not_cleared = None;
 
     for target in resolved_targets {
         progress.on_step(&format!("Applying changes to '{}'...", target.name));
-
-        if let Err(e) = change_directory(&target.path) {
-            failures.push(CarryFailure {
+        // Move mode clears the source, once the target has the changes
+        let applied = match copy_mode {
+            true => snapshot.copy_to(&target.path).map(|()| None),
+            false => snapshot.move_to(&target.path).map(super::why_not_cleared),
+        };
+        match applied {
+            Ok(why) => {
+                progress.on_debug(&format!("Changes applied to '{}'", target.name));
+                successes.push(target);
+                not_cleared = why;
+            }
+            Err(e) => failures.push(CarryFailure {
                 name: target.name,
-                error: format!("Failed to change directory: {}", e),
-            });
-            continue;
-        }
-
-        if let Err(e) = git.stash_apply() {
-            failures.push(CarryFailure {
-                name: target.name.clone(),
-                error: format!(
-                    "Failed to apply changes: {}. Resolve with: cd {} && git stash apply",
-                    e,
-                    target.path.display()
-                ),
-            });
-        } else {
-            progress.on_debug(&format!("Changes applied to '{}'", target.name));
-            successes.push(target);
+                error: format!("Failed to apply changes: {e:#}"),
+            }),
         }
     }
 
-    // Handle stash cleanup based on mode
-    let stash_preserved;
-    if copy_mode {
-        progress.on_step("Restoring changes in source worktree...");
-        change_directory(&source_worktree)?;
-        if let Err(e) = git.stash_pop() {
-            progress.on_warning(&format!(
-                "Failed to restore stashed changes: {}. Run 'git stash pop' to restore.",
-                e
-            ));
-            stash_preserved = true;
-        } else {
-            stash_preserved = false;
-        }
-    } else {
-        // Move mode: drop the stash since we moved the changes
-        if let Err(e) = git.stash_drop() {
-            progress.on_warning(&format!("Failed to drop stash: {}", e));
-            stash_preserved = true;
-        } else {
-            stash_preserved = false;
-        }
-    }
+    let left_behind = match successes.is_empty() {
+        true => None,
+        false => super::left_behind(&snapshot),
+    };
 
     // Change to the last successful target, or stay in source
     let last_target_path = successes
         .last()
         .map(|t| t.path.clone())
-        .unwrap_or_else(|| source_worktree.clone());
-
-    change_directory(&last_target_path)?;
-    let cd_target = get_current_directory()?;
-    let has_failures = !failures.is_empty();
+        .unwrap_or(source_worktree);
+    // No error from here on: it would hide what happened
+    let cd_target = change_directory(&last_target_path)
+        .and_then(|()| get_current_directory())
+        .unwrap_or(last_target_path);
 
     Ok(CarryResult {
         successes,
         failures,
         copy_mode,
         cd_target,
-        stash_preserved: stash_preserved || has_failures,
-        no_changes: false,
-        no_valid_targets: false,
-        resolution_errors: Vec::new(),
+        not_cleared,
+        left_behind,
+        ..Default::default()
     })
 }

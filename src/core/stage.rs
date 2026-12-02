@@ -36,7 +36,7 @@ pub enum StageId {
     /// `+refs/heads/*:refs/remotes/<remote>/*` fetch that follows the
     /// general one). Planned right after [`StageId::Fetch`].
     Tracking,
-    /// Carry uncommitted changes into the new worktree (stash + apply).
+    /// Carry uncommitted changes into the new worktree (apply, then clear).
     Carry,
     /// `worktree-pre-create` hooks.
     PreCreateHooks,

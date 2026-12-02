@@ -1,0 +1,108 @@
+name: A carry that works leaves the same end state as ever
+description: >
+  #1082: staged, unstaged, deleted, renamed, executable, linked and untracked
+  changes arrive as they did, and leave the source clean, with an older stash on
+  the list that nothing touches. What isn't a failed carry keeps exit 0, while a
+  target that doesn't exist is one.
+
+repos:
+  - name: test-repo
+    use_fixture: standard-remote
+
+steps:
+  - name: An older stash and a mix of changes
+    run: |
+      set -euo pipefail
+      git-worktree-clone --layout contained $REMOTE_TEST_REPO
+      cd $WORK_DIR/test-repo/main
+      for f in gone old exe; do echo $f > $f.txt; done
+      git add . && git commit -qm files
+      git-worktree-checkout develop
+      git -C ../develop merge -q -m merge main || true
+      git -C ../develop checkout -q --theirs . 2>/dev/null || true
+      cat > $WORK_DIR/reset <<RESET
+      cd $WORK_DIR/test-repo/main
+      git stash clear
+      for w in . ../develop; do git -C \$w reset -q --hard && git -C \$w clean -qfd; done
+      echo older > main.py && git stash push -q -m OLDER
+      echo staged > staged.txt && git add staged.txt
+      echo unstaged > main.py
+      rm gone.txt
+      git mv old.txt moved.txt
+      chmod +x exe.txt
+      ln -s main.py link
+      mkdir -p new/sub && echo untracked > new/sub/untracked.txt
+      RESET
+    expect:
+      exit_code: 0
+
+  - name: Move, from inside an untracked directory, takes them away
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      cd new/sub
+      daft carry develop
+      [ -d . ] && [ -z "$(ls -A .)" ]
+      cd ../..
+      [ -z "$(git status --porcelain)" ]
+      git -C ../develop status --porcelain -uall
+      [ -x ../develop/exe.txt ] && [ "$(readlink ../develop/link)" = main.py ]
+      [ "$(git stash list --format=%gs)" = "On main: OLDER" ]
+      git fsck --no-dangling
+    expect:
+      exit_code: 0
+      output_contains:
+        - "A  staged.txt"
+        - " M main.py"
+        - " D gone.txt"
+        - "A  moved.txt"
+        - " M exe.txt"
+        - "?? link"
+        - "?? new/sub/untracked.txt"
+
+  - name: Copy leaves the source exactly as it was, staging included
+    run: |
+      set -euo pipefail
+      . $WORK_DIR/reset
+      before=$(git status --porcelain -uall)
+      daft carry --copy develop
+      [ "$(git status --porcelain -uall)" = "$before" ]
+      git -C ../develop status --porcelain -uall
+      [ "$(git stash list --format=%gs)" = "On main: OLDER" ]
+    expect:
+      exit_code: 0
+      output_contains:
+        - "A  staged.txt"
+        - " M main.py"
+        - " D gone.txt"
+        - "A  moved.txt"
+        - " M exe.txt"
+        - "?? link"
+        - "?? new/sub/untracked.txt"
+
+  - name: Nothing to carry, and no target but this worktree, are not failures
+    run: |
+      set -euo pipefail
+      git reset -q --hard && git clean -qfd
+      daft carry develop
+      echo dirty > main.py
+      daft carry main
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "No uncommitted changes to carry."
+        - "No valid targets to carry changes to."
+
+  - name: A target that doesn't exist fails, and the cd target is written
+    run: |
+      set -euo pipefail
+      rc=0; DAFT_CD_FILE=$WORK_DIR/cd daft carry no-such-target || rc=$?
+      [ $rc -eq 1 ]
+      [ "$(cat main.py)" = dirty ]
+      [ "$(cd "$(cat $WORK_DIR/cd)" && pwd -P)" = "$(pwd -P)" ]
+    cwd: "$WORK_DIR/test-repo/main"
+    expect:
+      exit_code: 0
+      output_contains:
+        - "No changes were made."
