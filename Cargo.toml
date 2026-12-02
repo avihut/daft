@@ -95,12 +95,17 @@ serde_yaml = "0.9"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 termimad = "0.35"
 version-migrate = "0.21"
-gix = { version = "0.87", default-features = false, features = [
+gix = { version = "0.91", default-features = false, features = [
     "blocking-network-client",
     "blocking-http-transport-reqwest-rust-tls",
     "status",
     "revparse-regex",
     "sha1",
+    # 0.91 moved the non-Unicode `working-tree-encoding` codecs behind default
+    # features; without them status errors on any repo that uses one.
+    "encoding-western",
+    "encoding-legacy",
+    "encoding-asian",
 ] }
 globset = "0.4.18"
 indicatif = "0.18"

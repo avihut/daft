@@ -731,8 +731,8 @@ fn open_target_repo(target: &Target, local: &LocalContext) -> Option<gix::Reposi
 /// `git symbolic-ref --short HEAD` — which that path shells out to — succeeds
 /// on an **unborn** HEAD (the branch is named, it just has no commit yet) and
 /// fails only when HEAD is detached. gix's `head_ref()` returns `None` for
-/// both, so matching on `head().kind` is what keeps a fresh clone of an empty
-/// repo from being reported as branchless.
+/// both, so asking for `head().referent_name()` is what keeps a fresh clone
+/// of an empty repo from being reported as branchless.
 ///
 /// Note daft has two representations of "no branch": a task gets the literal
 /// `HEAD` (this path), while a sandbox worktree's create/remove hooks get an
@@ -744,10 +744,9 @@ fn task_branch_name(repo: Option<&gix::Repository>) -> String {
     let Ok(head) = repo.head() else {
         return detached;
     };
-    match head.kind {
-        gix::head::Kind::Symbolic(ref reference) => reference.name.shorten().to_string(),
-        gix::head::Kind::Unborn(ref name) => name.shorten().to_string(),
-        gix::head::Kind::Detached { .. } => detached,
+    match head.referent_name() {
+        Some(name) => name.shorten().to_string(),
+        None => detached,
     }
 }
 

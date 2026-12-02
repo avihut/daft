@@ -476,6 +476,7 @@ pub fn rev_list_count(repo: &Repository, range: &str) -> Result<u32> {
         let merge_base = repo
             .merge_base(from_id.detach(), to_id.detach())
             .ok()
+            .flatten()
             .map(|id| id.detach());
 
         let mut count: u32 = 0;
@@ -1022,6 +1023,35 @@ mod tests {
         std::fs::write(dir.path().join("untracked.txt"), "new file").unwrap();
         let result = has_uncommitted_changes(&repo).unwrap();
         assert!(result, "Should detect untracked files");
+    }
+
+    /// gix gates every non-Unicode `working-tree-encoding` codec behind a
+    /// cargo feature. Dropping one still compiles, and then status errors on
+    /// any repository that uses it, so this covers each feature's group.
+    #[test]
+    #[serial]
+    fn test_has_uncommitted_changes_reads_legacy_encodings() {
+        for encoding in ["windows-1252", "KOI8-R", "Shift_JIS", "GB18030"] {
+            let (dir, _repo) = create_test_repo();
+            let path = dir.path().canonicalize().unwrap();
+            let attributes = format!("*.enc text working-tree-encoding={encoding}\n");
+            std::fs::write(path.join(".gitattributes"), attributes).unwrap();
+            std::fs::write(path.join("a.enc"), "plain\n").unwrap();
+            for args in [&["add", "."][..], &["commit", "-q", "-m", "encoded"]] {
+                let out = git_cmd().args(args).current_dir(&path).output().unwrap();
+                assert!(out.status.success(), "{encoding}: git {args:?}: {out:?}");
+            }
+            // A moved mtime makes status re-read the content through the codec.
+            let file = std::fs::File::options()
+                .write(true)
+                .open(path.join("a.enc"))
+                .unwrap();
+            file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+
+            let dirty = has_uncommitted_changes(&reopen(&path));
+            assert!(matches!(dirty, Ok(false)), "{encoding}: {dirty:?}");
+        }
     }
 
     #[test]
