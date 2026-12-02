@@ -722,31 +722,27 @@ mod tests {
 
     /// Once the run is interrupted no removal begins: the rename is the first
     /// step of one, and no git is asked before it when the removal is forced.
+    /// (Uninterrupted, the next step is a `git worktree remove` in the cwd,
+    /// which is this repository under `cargo test`: so no arm for that.)
     #[test]
     fn nothing_is_moved_into_the_trash_after_an_interrupt() {
-        let disposed = |interrupted: bool, wait: u64| {
-            let tmp = tempfile::tempdir().unwrap();
-            let worktree = tmp.path().join("wt");
-            std::fs::create_dir(&worktree).unwrap();
-            std::fs::write(worktree.join(".git"), "gitdir: nowhere").unwrap();
-            let flag = std::sync::Arc::new(crate::git::cancel::CancelFlag::new());
-            if interrupted {
-                flag.escalate();
-            }
-            let (path, git_dir) = (worktree.clone(), tmp.path().join(".git"));
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let git = GitCommand::new(true).with_interrupt(Some(&flag));
-                let _ = tx.send(dispose(&git, &git_dir, &path, true));
-            });
-            let answer = rx.recv_timeout(std::time::Duration::from_secs(wait));
-            let trash = std::fs::read_dir(trash_dir(&tmp.path().join(".git")));
-            let trashed = trash.map_or(0, |entries| entries.count());
-            (answer.ok(), worktree.exists(), trashed)
-        };
-        // Git knows nothing of it: moved aside, and put back.
-        assert_eq!(disposed(false, 30), (Some(Disposition::Declined), true, 0));
-        assert_eq!(disposed(true, 1), (None, true, 0));
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("wt");
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: nowhere").unwrap();
+        let flag = std::sync::Arc::new(crate::git::cancel::CancelFlag::new());
+        flag.escalate();
+        let (path, git_dir) = (worktree.clone(), tmp.path().join(".git"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let git = GitCommand::new(true).with_interrupt(Some(&flag));
+            let _ = tx.send(dispose(&git, &git_dir, &path, true));
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_err());
+        assert!(worktree.join(".git").exists(), "it was moved");
+        assert!(!trash_dir(&tmp.path().join(".git")).join("wt").exists());
+        let trash = std::fs::read_dir(trash_dir(&tmp.path().join(".git")));
+        assert_eq!(trash.map_or(0, |entries| entries.count()), 0);
     }
 
     /// A status that failed is not answered with the ordinary removal while
@@ -755,9 +751,8 @@ mod tests {
     fn a_failed_status_waits_for_the_interrupt_that_may_have_caused_it() {
         let declined = |interrupted: bool, wait: u64| {
             let tmp = tempfile::tempdir().unwrap();
+            // Gone, so the status fails without a git having to run.
             let worktree = tmp.path().join("wt");
-            std::fs::create_dir(&worktree).unwrap();
-            std::fs::write(worktree.join(".git"), "gitdir: nowhere").unwrap();
             let flag = std::sync::Arc::new(crate::git::cancel::CancelFlag::new());
             let late = std::sync::Arc::clone(&flag);
             let git_dir = tmp.path().join(".git");
