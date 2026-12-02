@@ -20,6 +20,11 @@ as siblings, each containing a different branch.
 .PP
 If the repository contains a .daft/hooks/ directory and the repository is
 trusted, lifecycle hooks are executed. See git\-daft(1) for hook management.
+.PP
+With several branches (\-b, repeatable) on a terminal, progress is a table that
+follows the rows being worked on until you scroll it with the arrow keys or
+j/k, PgUp/PgDn, or g/G. However the run ends, the whole table is then printed
+as ordinary output, with a count of what became of its rows. Ctrl+C starts no further worktree and exits with 130.
 .SH OPTIONS
 .TP
 \fB\-b\fR, \fB\-\-branch\fR \fI<BRANCH>\fR

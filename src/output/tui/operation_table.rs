@@ -5,6 +5,8 @@
 //! without each reimplementing the wiring.
 
 use super::{columns::Column, driver::TuiRenderer, state::TuiState};
+use crate::git::cancel::CancelFlag;
+use crate::output::term_guard;
 use crate::{
     core::worktree::info_field::FieldSet,
     core::worktree::list::Stat,
@@ -16,6 +18,8 @@ use crate::{
     output::tui::WorktreeRow,
     output::tui::state::{GovernorSummary, HookSummaryEntry},
 };
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{path::PathBuf, sync::mpsc};
 
 /// Configuration for a TUI table operation.
@@ -26,9 +30,6 @@ pub struct TableConfig {
     pub columns_explicit: bool,
     /// User-specified sort order (`None` = default alphabetical).
     pub sort_spec: Option<SortSpec>,
-    /// Extra rows to reserve in the viewport for dynamically discovered entries
-    /// (e.g., gone branches found after fetch, or branches cloned incrementally).
-    pub extra_rows: u16,
     /// Verbosity level.  `>= 1` enables hook sub-rows in the TUI.
     pub verbosity: u8,
     /// Pin the default branch to the first row regardless of `--sort`.
@@ -87,6 +88,77 @@ pub struct OperationTable {
     /// External cancel signal forwarded to the renderer (see
     /// [`Self::with_cancel_signal`]).
     cancel_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Cancelled by Ctrl-C (see [`Self::with_interrupt`]).
+    interrupt: Option<Arc<CancelFlag>>,
+}
+
+/// Ctrl-C and key input for a run whose caller neither holds raw mode nor
+/// handles a cancel. `ISIG` stays on, so Ctrl-C is a real SIGINT to the whole
+/// process group; all the handler does is cancel the flag and leave the print
+/// to the render loop.
+struct Interruptible {
+    flag: Arc<CancelFlag>,
+    keys_paused: Arc<AtomicBool>,
+    has_keys: bool,
+    /// The number of the signal that ended the run.
+    ended_by: Arc<AtomicUsize>,
+    /// Nothing handled Ctrl-C before this table did.
+    was_unhandled: bool,
+    _echo: term_guard::EchoCtlGuard,
+}
+
+/// A second interrupt doesn't wait for the print, unless it is the first one
+/// arriving again: a hangup can reach daft from the kernel and from the shell
+/// a few milliseconds apart, and the print takes about as long.
+fn arm_hard_exit(first: std::time::Instant) {
+    crate::interrupt::set_behavior(move || {
+        if first.elapsed() < std::time::Duration::from_millis(500) {
+            return arm_hard_exit(first);
+        }
+        term_guard::restore_active_termios();
+        let _ = crossterm::execute!(std::io::stderr(), crossterm::cursor::Show);
+        std::process::exit(130);
+    });
+}
+
+impl Interruptible {
+    fn arm(flag: Arc<CancelFlag>) -> Self {
+        let echo = term_guard::EchoCtlGuard::new();
+        let keys_paused = Arc::new(AtomicBool::new(false));
+        let has_keys = term_guard::begin_key_input(Arc::clone(&keys_paused));
+        let on_interrupt = Arc::clone(&flag);
+        let was_unhandled = !crate::interrupt::is_installed();
+        crate::interrupt::set_behavior(move || {
+            on_interrupt.soft_escalate_once();
+            arm_hard_exit(std::time::Instant::now());
+        });
+        Self {
+            ended_by: flag.cancel_on_signals(),
+            flag,
+            keys_paused,
+            has_keys,
+            was_unhandled,
+            _echo: echo,
+        }
+    }
+
+    /// Give the terminal back. An interrupted run ends here: returning would
+    /// let the caller carry on with what it does after a finished one, which
+    /// in prune removes the current worktree.
+    fn finish(self) {
+        crate::interrupt::clear_behavior();
+        term_guard::end_key_input();
+        let (flag, ended_by) = (Arc::clone(&self.flag), Arc::clone(&self.ended_by));
+        let was_unhandled = self.was_unhandled;
+        drop(self);
+        if was_unhandled {
+            crate::interrupt::disarm();
+        }
+        // Only now: whatever came before this is in the flag.
+        if flag.is_cancelled() {
+            std::process::exit(128 + ended_by.load(Ordering::SeqCst) as i32);
+        }
+    }
 }
 
 impl OperationTable {
@@ -115,7 +187,16 @@ impl OperationTable {
             config,
             unowned_start_index,
             cancel_signal: None,
+            interrupt: None,
         }
+    }
+
+    /// Own Ctrl-C and the keys for this run. Ctrl-C cancels `flag`, which the
+    /// workers observe so that no new step starts, and then the table is
+    /// printed and the process exits with 130: [`Self::run`] does not return.
+    pub fn with_interrupt(mut self, flag: Arc<CancelFlag>) -> Self {
+        self.interrupt = Some(flag);
+        self
     }
 
     /// Observe an external cancel signal (see `TuiRenderer::with_cancel_signal`):
@@ -153,13 +234,21 @@ impl OperationTable {
         // for callers without forge data.
         state.live.cfg.forge_prs = self.config.forge_prs;
 
-        let mut renderer =
-            TuiRenderer::new(state, self.receiver).with_extra_rows(self.config.extra_rows);
+        let mut renderer = TuiRenderer::new(state, self.receiver);
         if let Some(cancel) = self.cancel_signal {
             renderer = renderer.with_cancel_signal(cancel);
         }
+        let interruptible = self.interrupt.map(Interruptible::arm);
+        if let Some(it) = &interruptible {
+            let (flag, paused) = (Arc::clone(&it.flag), Arc::clone(&it.keys_paused));
+            renderer = renderer.with_interrupt(flag, it.has_keys, paused);
+        }
 
-        let final_state = renderer.run()?;
+        let result = renderer.run();
+        if let Some(it) = interruptible {
+            it.finish();
+        }
+        let final_state = result?;
 
         Ok(CompletedTable {
             cancelled: final_state.live.cancelled,
@@ -184,7 +273,6 @@ mod tests {
             columns: None,
             columns_explicit: false,
             sort_spec: None,
-            extra_rows: 0,
             verbosity: 0,
             pin_default_branch: true,
             partition_by_owner: true,
@@ -197,7 +285,6 @@ mod tests {
             columns: None,
             columns_explicit: false,
             sort_spec: None,
-            extra_rows: 0,
             verbosity: 1,
             pin_default_branch: true,
             partition_by_owner: true,

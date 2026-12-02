@@ -120,6 +120,46 @@ Only `daft list` and `daft repo list` take `Esc` — commands that change your
 worktrees (`daft sync`, `daft prune`, `daft clone`) deliberately ignore it, so
 a stray keypress can never abandon a rebase or a push mid-flight.
 
+### Long tables
+
+A table with more rows than the terminal has lines is never cut off. While it
+fills in, the column header and the footer stay put and the rows between them
+scroll; a line under the rows says how many are out of view.
+
+| Key | Moves |
+|-----|-------|
+| `↑` / `↓`, `k` / `j` | One line |
+| `PgUp` / `PgDn` | One page |
+| `g` / `G` | To the top or the bottom |
+
+When the run ends — on its own, with `Esc`, or with `Ctrl+C` — the whole table
+is printed as ordinary output, so it is all there when you scroll back. A cell
+that never landed shows a dash.
+
+`daft sync`, `daft prune`, `daft clone` with several branches,
+`daft repo remove --purge` and `daft repo list --columns +size` draw their
+tables the same way. Those that change something also follow the rows being
+worked on, until you scroll.
+
+### Row counts
+
+In a terminal the table ends with its rows counted by kind, since they are not
+all worktrees:
+
+```
+60 worktrees · 4 branches · 3 open PRs
+```
+
+`daft repo list` counts repositories, and commands that change something also
+say what became of the rows, in the words of the Status column:
+
+```
+60 worktrees · 57 up to date · 2 diverged · 1 failed
+```
+
+Rows that a run ended without finishing are counted as `unfinished`. Piped
+output and `--format` don't have this line.
+
 ### Listing other repositories
 
 Give a [cataloged repository](/graph/repo-catalog) as the positional argument

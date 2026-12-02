@@ -30,6 +30,7 @@ pub mod notice;
 pub mod outline;
 pub mod pager;
 pub(crate) mod palette;
+pub mod summary;
 pub(crate) mod term_guard;
 mod test;
 pub mod timeline;

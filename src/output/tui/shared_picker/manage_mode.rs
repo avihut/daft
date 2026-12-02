@@ -1247,4 +1247,46 @@ mod tests {
             "info message should explain the file is missing: {msg}"
         );
     }
+
+    /// With more worktrees than lines, the cursor must stay on screen all the
+    /// way down and all the way back up.
+    #[test]
+    fn the_cursor_stays_in_view_in_both_directions() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let names: Vec<String> = (1..=41).map(|n| format!("w{n:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (_tmp, mut mode, mut state) = setup(&names, ".env");
+        state.focus = FocusPanel::WorktreeList;
+        let highlighter = super::super::highlight::Highlighter::new();
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+
+        // The pointer's line and the worktree on it, read off the screen.
+        let mut pointed = |state: &mut PickerState| -> Option<(u16, String)> {
+            terminal
+                .draw(|frame| super::super::render::render(state, &mut mode, &highlighter, frame))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .map(|y| {
+                    let line: String = (0..30).map(|x| buffer[(x, y)].symbol()).collect();
+                    (y, line)
+                })
+                .find(|(_, line)| line.contains('\u{25b8}'))
+                .and_then(|(y, line)| line.find('w').map(|at| (y, line[at..at + 3].to_string())))
+        };
+        let down: Vec<usize> = (0..names.len()).collect();
+        for &at in down.iter().chain(down.iter().rev()) {
+            state.tabs[0].list_cursor = at;
+            let (_, name) = pointed(&mut state).expect("the pointer is on screen");
+            assert_eq!(name, names[at]);
+        }
+
+        // Moving inside the window moves the pointer, not the window.
+        state.tabs[0].list_cursor = 40;
+        let (bottom, _) = pointed(&mut state).unwrap();
+        state.tabs[0].list_cursor = 39;
+        let (above, _) = pointed(&mut state).unwrap();
+        assert_eq!(above, bottom - 1);
+    }
 }

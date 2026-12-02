@@ -131,6 +131,11 @@ interrupted rebase is aborted to restore the worktree; and sync prints partial
 results and exits 130. A second Ctrl+C force-kills anything still running and
 exits immediately.
 
+On a terminal, progress is a table that follows the rows being worked on until
+you scroll it with the arrow keys or j/k, PgUp/PgDn, or g/G. However the run
+ends, the whole table is then printed as ordinary output, with a count of
+what became of its rows, for example 60 worktrees · 57 up to date · 1 failed.
+
 For fine-grained control over either phase, use `daft prune` and `daft update`
 separately.
 "#)]
@@ -758,22 +763,6 @@ fn run_tui(
                 .map(|info| (info.name.clone(), info.owner.clone()))
                 .collect(),
         );
-    // Budget hook + job sub-rows per worktree. Not all worktrees will have
-    // hooks, but the ratatui inline viewport cannot grow after creation, so
-    // over-allocate. A recognized hook manager (#753) turns one opaque
-    // pre-push job into its real job list — lefthook runs of 6-8 jobs are
-    // ordinary — so 16 rows per worktree covers a realistic run. Saturating:
-    // a fleet large enough to overflow `len * 16` (~4096 worktrees) must clamp
-    // high, never wrap to a tiny value that clips every hook row. Ratatui caps
-    // the viewport at the terminal height regardless, which is the true ceiling
-    // — a run whose sub-rows genuinely exceed the terminal height still clips,
-    // an inherent limit of a fixed inline viewport.
-    let hook_extra_rows: u16 = if args.verbose >= 1 {
-        u16::try_from(worktree_infos.len().saturating_mul(16)).unwrap_or(u16::MAX)
-    } else {
-        0
-    };
-
     // ── Create channel and spawn orchestrator ──────────────────────────
     let (tx, rx) = std::sync::mpsc::channel();
     // Clone for the streaming collector below, since `tx` is moved into the
@@ -887,7 +876,7 @@ fn run_tui(
 
     let orchestrator_handle = std::thread::spawn(move || {
         // ── Phase 1: Fetch ─────────────────────────────────────────────
-        if !sync_shared::run_fetch_phase(&tx, &orch_settings.remote, Some(&orch_cancel)) {
+        if !sync_shared::run_fetch_phase(&tx, &orch_settings.remote, Some(&orch_cancel), None) {
             return;
         }
 
@@ -1094,6 +1083,7 @@ fn run_tui(
                             &shared_hooks_config,
                             &tx_for_tasks,
                             &orch_merged_witness,
+                            None,
                         );
                         if matches!(message, TaskMessage::Deferred) {
                             *deferred_branch_writer.lock().unwrap() = Some(branch_name.clone());
@@ -1319,7 +1309,6 @@ fn run_tui(
             columns: tui_columns,
             columns_explicit,
             sort_spec,
-            extra_rows: hook_extra_rows.saturating_add(5),
             verbosity: args.verbose,
             pin_default_branch: true,
             partition_by_owner: false, // External unowned_start_index drives the partition.

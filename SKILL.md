@@ -1314,8 +1314,11 @@ default branch), path (relative to cwd), base ahead/behind, file status (`!N`
 conflicted, `+N` staged, `-N` unstaged, `?N` untracked), remote status (`⇡N`
 unpushed, `⇣N` unpulled), branch age, owner, and commit info. When `user.email`
 is configured, output splits into two sections (your branches / other branches)
-per the resolved owner. `--format json` fields include `is_default_branch`,
-`staged`, `unstaged`, `untracked`, `conflicted`, `operation`, `identity_source`,
+per the resolved owner. On a terminal the table (like those of `sync`, `prune`,
+multi-branch `clone`, `repo remove --purge` and `repo list`) ends with a line of
+counts (`60 worktrees · 3 open PRs`); piped output never does, so a parser needs
+no special case. `--format json` fields include `is_default_branch`, `staged`,
+`unstaged`, `untracked`, `conflicted`, `operation`, `identity_source`,
 `remote_ahead`, `remote_behind`, `branch_age`, `owner_name`, `owner_email`; the
 `owner` field is `{name, email}` or `null`.
 

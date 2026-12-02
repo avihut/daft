@@ -16,6 +16,7 @@ use crate::{
             format_human_size, format_remote_status, format_shorthand_age, relative_display_path,
             shorthand_from_seconds, strip_ansi,
         },
+        summary,
     },
     remote::get_default_branch_local,
     settings::DaftSettings,
@@ -104,6 +105,14 @@ the pull-request refresh are given up on; any last-known value they were
 showing stays on screen, muted and no longer marked as refreshing, and the run
 keeps going until the remaining cells land. Press Esc again to exit without
 waiting for those. Ctrl+C still ends the run outright, as before.
+
+A table with more rows than the terminal has lines scrolls while it fills in:
+the arrow keys or j/k by a line, PgUp/PgDn by a page, g/G to either end. When
+the run ends, the whole table is printed as ordinary output.
+
+In a terminal the table ends with its rows counted by kind, for example
+60 worktrees · 4 branches · 3 open PRs. Piped and structured output don't have
+that line.
 
 The pr column shows the pull/merge request each row relates to (#123 for a
 GitHub PR, !45 for a GitLab MR). It is on by default in repositories with a
@@ -1594,6 +1603,10 @@ fn print_table(
     println!(
         "{}",
         paint_current_rows(&table.to_string(), infos, use_color)
+    );
+    summary::print(
+        &summary::kinds(infos.iter().map(|info| info.kind)),
+        selected_columns.contains(&ListColumn::Size),
     );
 }
 

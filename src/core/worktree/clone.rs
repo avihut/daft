@@ -668,11 +668,12 @@ pub fn create_satellite_worktree(
     worktree_path: &Path,
     remote_name: &str,
     checkout_upstream: bool,
+    interrupt: Option<&std::sync::Arc<crate::git::cancel::CancelFlag>>,
     progress: &mut dyn ProgressSink,
 ) -> Result<PathBuf> {
     progress.on_step(&format!("Creating worktree for '{}'", branch));
 
-    let git = GitCommand::new(false);
+    let git = GitCommand::new(false).with_interrupt(interrupt);
 
     ensure_parent_dir(worktree_path)?;
     git.worktree_add(worktree_path, branch)

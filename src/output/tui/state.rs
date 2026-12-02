@@ -54,6 +54,25 @@ pub enum FinalStatus {
     NoPushUpstream,
 }
 
+impl FinalStatus {
+    /// What the Status column and the summary line call it.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::Updated => "updated",
+            Self::UpToDate => "up to date",
+            Self::Rebased => "rebased",
+            Self::Conflict => "conflict",
+            Self::Diverged => "diverged",
+            Self::Skipped => "skipped",
+            Self::Pruned => "pruned",
+            Self::Dirty => "dirty",
+            Self::Failed => "failed",
+            Self::Pushed => "pushed",
+            Self::NoPushUpstream => "no remote",
+        }
+    }
+}
+
 /// Status of a single hook sub-row (for -v mode).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookSubStatus {

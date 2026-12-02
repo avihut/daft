@@ -87,6 +87,12 @@ pruned, the command checks out the default branch before deleting the old branch
 
 Pre-remove and post-remove lifecycle hooks are executed for each worktree
 removal if the repository is trusted. See git-daft(1) for hook management.
+
+On a terminal, progress is a table that follows the rows being worked on until
+you scroll it with the arrow keys or j/k, PgUp/PgDn, or g/G. However the run
+ends, the whole table is then printed as ordinary output, with a count of
+what became of its rows, for example 60 worktrees · 57 up to date · 1 failed.
+Ctrl+C starts nothing new, prints the table as it stands, and exits with 130.
 "#)]
 pub struct Args {
     #[arg(short, long, action = clap::ArgAction::Count,
@@ -418,9 +424,6 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
     let phases = vec![OperationPhase::Fetch, OperationPhase::Prune];
     let cwd = std::env::current_dir().unwrap_or_else(|_| project_root.clone());
 
-    // Capture count before worktree_infos is moved into OperationTable.
-    let worktree_count = worktree_infos.len();
-
     let hooks_config = crate::core::settings::load_hooks_config()?;
 
     // ── Create channel and spawn orchestrator ──────────────────────────
@@ -469,9 +472,12 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
     let orch_user_email: Arc<Option<String>> = Arc::new(user_email.clone());
     let orch_stat = stat;
 
+    let interrupt = Arc::new(crate::git::cancel::CancelFlag::new());
+    let orch_interrupt = Arc::clone(&interrupt);
+
     let orchestrator_handle = std::thread::spawn(move || {
         // ── Phase 1: Fetch ─────────────────────────────────────────────
-        if !sync_shared::run_fetch_phase(&tx, &orch_settings.remote, None) {
+        if !sync_shared::run_fetch_phase(&tx, &orch_settings.remote, None, Some(&orch_interrupt)) {
             return;
         }
 
@@ -510,7 +516,7 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
 
         // ── Phase 3: Run the DAG executor (skips the Fetch task) ───────
         let tx_for_tasks = tx.clone();
-        let executor = DagExecutor::new(dag, tx);
+        let executor = DagExecutor::new(dag, tx).with_cancel(Arc::clone(&orch_interrupt));
         executor.run(
             move |task: &SyncTask,
                   outcomes: &std::collections::HashSet<
@@ -543,6 +549,7 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
                             &shared_hooks_config,
                             &tx_for_tasks,
                             &orch_merged_witness,
+                            Some(&orch_interrupt),
                         );
                         if matches!(message, TaskMessage::Deferred) {
                             *deferred_branch_writer.lock().unwrap() = Some(branch_name.clone());
@@ -613,14 +620,6 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
     };
 
     // ── Run TUI via OperationTable on main thread ──────────────────────
-    // Budget hook + job sub-rows per worktree (2 hooks × ~3 jobs each).
-    // Not all worktrees will have hooks, but the ratatui inline viewport
-    // cannot grow after creation, so over-allocate.
-    let hook_extra_rows = if args.verbose >= 1 {
-        (worktree_count as u16) * 8
-    } else {
-        0
-    };
     let table = OperationTable::new(
         phases,
         worktree_infos,
@@ -632,7 +631,6 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
             columns: tui_columns,
             columns_explicit,
             sort_spec,
-            extra_rows: 5 + hook_extra_rows,
             verbosity: args.verbose,
             pin_default_branch: true,
             forge_prs: forge_lookup,
@@ -640,7 +638,8 @@ fn run_tui(args: Args, settings: DaftSettings) -> Result<()> {
             seeded_fields,
         },
         None,
-    );
+    )
+    .with_interrupt(interrupt);
     let completed = table.run()?;
 
     if let Some(handle) = collector_handle {

@@ -80,7 +80,7 @@ These are choices daft has either made or left open. The questions came from div
 
 daft renders TUIs in **two modes**, by purpose:
 
-- **Inline viewport** for sync / prune progress — `src/output/tui/mod.rs`, `driver.rs`, `render.rs`. The table stays in scrollback so the user can scroll back to a completed run.
+- **Inline region** for the live tables — `src/output/tui/driver.rs`, `window.rs`, `render.rs`. On exit the whole table is printed as ordinary lines, so the user can scroll back to a completed run whatever the terminal's height. Nothing in that print may look in progress: an unfilled cell is `—`, an interrupted row is a dim `⊘ interrupted`. The table ends with a dim line of counts (`output/summary.rs`): rows by kind, then outcomes in the Status column's words, with only `failed` in color. Zero counts are left out.
 - **Alternate-screen takeover** for pickers — `shared_picker/`. Full-screen modal interactions that disappear on exit.
 
 Decision rule: if the output should remain visible after the command exits, use inline. If it's a modal interaction the user dismisses, use alternate screen. Don't add a third paradigm (persistent multi-panel à la lazygit) without a strong reason — daft's flows are transactional, not session-oriented.

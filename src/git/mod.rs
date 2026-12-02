@@ -141,6 +141,8 @@ pub struct GitCommand {
     /// Sync-push supervision extras (governor observers). `None` for every
     /// non-sync caller.
     pub(crate) push_supervision: Option<PushSupervision>,
+    /// Set in a run that the interrupt ends (see [`Self::output`]).
+    interrupt: Option<std::sync::Arc<cancel::CancelFlag>>,
 }
 
 impl GitCommand {
@@ -150,6 +152,54 @@ impl GitCommand {
             gix_repos: Mutex::new(HashMap::new()),
             cancel: None,
             push_supervision: None,
+            interrupt: None,
+        }
+    }
+
+    /// For a worker in a run that the interrupt ends.
+    pub(crate) fn with_interrupt(
+        mut self,
+        interrupt: Option<&std::sync::Arc<cancel::CancelFlag>>,
+    ) -> Self {
+        self.interrupt = interrupt.cloned();
+        self
+    }
+
+    /// Don't go on once the run is interrupted.
+    pub(crate) fn hold_if_interrupted(&self) {
+        if let Some(interrupt) = &self.interrupt {
+            interrupt.hold_if_cancelled();
+        }
+    }
+
+    /// Run a git. Once the run is interrupted none starts, and one that the
+    /// interrupt ended never returns to its caller.
+    pub(crate) fn output(
+        &self,
+        cmd: &mut std::process::Command,
+    ) -> std::io::Result<std::process::Output> {
+        match &self.interrupt {
+            Some(interrupt) => interrupt.output(cmd),
+            None => cmd.output(),
+        }
+    }
+
+    /// The end of [`Self::output`], for a git that is run another way.
+    pub(crate) fn hold_if_killed(&self, status: std::process::ExitStatus) {
+        if let Some(interrupt) = &self.interrupt {
+            interrupt.hold_if_killed(status);
+        }
+    }
+
+    /// The same for a failed git that was run some other way, so that how it
+    /// ended is not known: wait out the moment a signal takes to arrive.
+    pub(crate) fn settle(&self) {
+        for _ in 0..100 {
+            let Some(interrupt) = &self.interrupt else {
+                return;
+            };
+            interrupt.hold_if_cancelled();
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 

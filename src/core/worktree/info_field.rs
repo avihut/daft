@@ -56,6 +56,11 @@ impl FieldSet {
             | Self::FORGE_REF.0,
     );
 
+    /// Fields a clone collects for each worktree it creates. One constant
+    /// serves the collector request and its complement, the seed-final cells,
+    /// so a field nobody collects can't read as in flight.
+    pub const POST_CLONE: Self = Self(Self::LAST_COMMIT.0 | Self::BRANCH_AGE.0);
+
     /// Fields whose values can change after any per-branch task
     /// (Update / Rebase / Push). Used by the orchestrator for post-task
     /// re-runs.

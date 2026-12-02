@@ -22,6 +22,7 @@ pub struct TuiBridge {
     output: BufferingOutput,
     sender: mpsc::Sender<DagEvent>,
     branch_name: String,
+    interrupt: Option<std::sync::Arc<crate::git::cancel::CancelFlag>>,
 }
 
 impl TuiBridge {
@@ -40,7 +41,18 @@ impl TuiBridge {
             output: BufferingOutput::new(),
             sender,
             branch_name: branch_name.into(),
+            interrupt: None,
         }
+    }
+
+    /// Hold the calling worker after a hook once `interrupt` is cancelled, so
+    /// that what the hook preceded (a removal) doesn't happen.
+    pub fn with_interrupt(
+        mut self,
+        interrupt: Option<&std::sync::Arc<crate::git::cancel::CancelFlag>>,
+    ) -> Self {
+        self.interrupt = interrupt.cloned();
+        self
     }
 
     /// Take any warnings that were buffered during hook execution.
@@ -75,7 +87,11 @@ impl HookRunner for TuiBridge {
         let hook_type = ctx.hook_type;
 
         let presenter = TuiPresenter::new(self.sender.clone(), self.branch_name.clone(), hook_type);
-        match self.executor.execute(ctx, &mut self.output, presenter) {
+        let result = self.executor.execute(ctx, &mut self.output, presenter);
+        if let Some(interrupt) = &self.interrupt {
+            interrupt.hold_if_cancelled();
+        }
+        match result {
             Ok(result) => {
                 if result.skipped {
                     // Trust-skipped hooks accumulate a pending notice in
@@ -203,5 +219,33 @@ mod tests {
         bridge.on_step("step message");
         bridge.on_warning("warning message");
         bridge.on_debug("debug message");
+    }
+
+    /// A removal follows its pre-remove hook. Once the run is interrupted the
+    /// hook must not hand control back, or the removal would go ahead while
+    /// the table is being printed.
+    #[test]
+    fn an_interrupted_run_never_gets_past_a_hook() {
+        use crate::git::cancel::CancelFlag;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let run = |cancelled: bool| {
+            let flag = Arc::new(CancelFlag::new());
+            if cancelled {
+                flag.escalate();
+            }
+            let (done_tx, done_rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let (tx, _rx) = mpsc::channel();
+                let mut bridge = TuiBridge::new(make_executor_disabled(), tx, "main")
+                    .with_interrupt(Some(&flag));
+                let _ = bridge.run_hook(&make_context(HookType::PreRemove));
+                let _ = done_tx.send(());
+            });
+            done_rx.recv_timeout(Duration::from_millis(if cancelled { 300 } else { 20_000 }))
+        };
+        assert!(run(false).is_ok(), "an ordinary run carries on");
+        assert!(run(true).is_err(), "an interrupted one does not");
     }
 }

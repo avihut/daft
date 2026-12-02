@@ -32,11 +32,11 @@ use std::time::{Duration, Instant};
 /// 2 = hard-cancel: children get SIGKILL.
 ///
 /// Escalation is monotonic — the flag never goes down.
-pub struct CancelFlag(AtomicUsize);
+pub struct CancelFlag(Arc<AtomicUsize>);
 
 impl CancelFlag {
     pub fn new() -> Self {
-        Self(AtomicUsize::new(0))
+        Self(Arc::default())
     }
 
     pub fn level(&self) -> usize {
@@ -70,6 +70,97 @@ impl CancelFlag {
             .0
             .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
     }
+}
+
+/// For a run that ends with the interrupt, in a process that outlives it only
+/// to print what it has. Its children don't: the terminal signals the whole
+/// process group, and a worker can see its git die before any thread of daft
+/// has run. Taken for an answer, a dead git is a reason to try another way, or
+/// to go on to the next worktree.
+impl CancelFlag {
+    /// Cancel from the signal handler itself, the moment the signal arrives.
+    /// A handler that is a thread (`ctrlc`'s) can come too late. Returns where
+    /// the handler leaves the signal's number. Only for a flag that is never
+    /// taken past soft: the handler stores that level whatever the flag holds.
+    pub fn cancel_on_signals(&self) -> Arc<AtomicUsize> {
+        let ended_by = Arc::new(AtomicUsize::new(2));
+        #[cfg(unix)]
+        for signal in INTERRUPTS {
+            let ended_by = Arc::clone(&ended_by);
+            let _ = signal_hook::flag::register_usize(signal as i32, ended_by, signal as usize);
+            let _ = signal_hook::flag::register_usize(signal as i32, Arc::clone(&self.0), 1);
+        }
+        ended_by
+    }
+
+    /// Block for good once cancelled. For a worker about to take a step it
+    /// must not take any more.
+    pub fn hold_if_cancelled(&self) {
+        while self.is_cancelled() {
+            std::thread::park();
+        }
+    }
+
+    /// Run a worker's child. Once the run is interrupted none starts, and one
+    /// that the interrupt ended never returns to its caller.
+    pub fn output(&self, cmd: &mut Command) -> std::io::Result<Output> {
+        self.hold_if_cancelled();
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        self.wait(child)
+    }
+
+    /// The end of [`Self::output`]. A child that was being forked while the
+    /// signal went out to the group did not get it, so it is passed on, by the
+    /// one thread that knows the pid is still the child's. As a SIGTERM: a
+    /// shell around git that gets a SIGINT of its own carries on.
+    fn wait(&self, child: Child) -> std::io::Result<Output> {
+        #[cfg(unix)]
+        if self.is_cancelled() {
+            use nix::{sys::signal, unistd::Pid};
+            let pid = Pid::from_raw(child.id() as i32);
+            let _ = signal::kill(pid, signal::Signal::SIGTERM);
+        }
+        let output = child.wait_with_output()?;
+        self.hold_if_killed(output.status);
+        Ok(output)
+    }
+
+    /// The same for a worker whose child has just ended. One that the
+    /// interrupt ended is the interrupt, whether or not it was noticed yet.
+    pub fn hold_if_killed(&self, status: ExitStatus) {
+        if ended_by_interrupt(status) {
+            self.soft_escalate_once();
+        }
+        self.hold_if_cancelled();
+    }
+}
+
+/// What ends a run, as Ctrl-C does.
+#[cfg(unix)]
+pub(crate) const INTERRUPTS: [nix::sys::signal::Signal; 3] = {
+    use nix::sys::signal::Signal;
+    [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]
+};
+
+#[cfg(unix)]
+fn ended_by_interrupt(status: ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    // Or the way a shell in between reports it. Not SIGHUP's 129, which is
+    // what git exits with when it is called wrongly.
+    status
+        .signal()
+        .is_some_and(|s| INTERRUPTS.map(|i| i as i32).contains(&s))
+        || matches!(status.code(), Some(130 | 143))
+}
+
+#[cfg(not(unix))]
+fn ended_by_interrupt(status: ExitStatus) -> bool {
+    // STATUS_CONTROL_C_EXIT
+    status.code() == Some(0xC000_013A_u32 as i32)
 }
 
 impl Default for CancelFlag {
@@ -1102,6 +1193,143 @@ mod supervisor_tests {
             .parse()
             .expect("pgid parses");
         assert_ne!(child_pgid, nix::unistd::getpgrp().as_raw());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod interrupt_tests {
+    use super::CancelFlag;
+    use crate::git::GitCommand;
+    use std::sync::Arc;
+
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// Whether `work` comes back: a long wait for one that should, however
+    /// loaded the machine, and a brief one for one that should not.
+    fn returns(expected: bool, work: impl FnOnce() + Send + 'static) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            work();
+            let _ = tx.send(());
+        });
+        let wait = Duration::from_millis(if expected { 30_000 } else { 700 });
+        rx.recv_timeout(wait).is_ok()
+    }
+
+    fn becomes(condition: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !condition() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        condition()
+    }
+
+    /// A git that died of the interrupt stops the worker that ran it, before
+    /// any thread has told daft about the signal, and stops the others.
+    #[test]
+    fn a_child_the_interrupt_killed_stops_its_worker_and_cancels_the_run() {
+        let after = |expected: bool, script: &'static str| {
+            let status = Command::new("sh").args(["-c", script]).status().unwrap();
+            let flag = Arc::new(CancelFlag::new());
+            let on_worker = Arc::clone(&flag);
+            let returned = returns(expected, move || on_worker.hold_if_killed(status));
+            (returned, flag.is_cancelled())
+        };
+        for killed in [
+            "kill -INT $$",
+            "kill -TERM $$",
+            "kill -HUP $$",
+            "exit 130",
+            "exit 143",
+        ] {
+            assert_eq!(after(false, killed), (false, true), "{killed}");
+        }
+        // Refusals, a usage error, and a death that nobody asked for.
+        for ended in ["exit 0", "exit 1", "exit 128", "exit 129", "kill -KILL $$"] {
+            assert_eq!(after(true, ended), (true, false), "{ended}");
+        }
+    }
+
+    #[test]
+    fn a_git_command_neither_starts_nor_returns_once_the_run_is_interrupted() {
+        let run = |cancelled: bool, interruptible: bool, script: String| {
+            let flag = Arc::new(CancelFlag::new());
+            if cancelled {
+                flag.escalate();
+            }
+            let expected = !interruptible || (!cancelled && !script.starts_with("kill"));
+            let returned = returns(expected, move || {
+                let git = GitCommand::new(true).with_interrupt(interruptible.then_some(&flag));
+                let _ = git.output(Command::new("sh").args(["-c", &script]));
+            });
+            (returned, expected)
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let started = tmp.path().join("started");
+        let touch = format!("touch '{}'", started.display());
+        assert_eq!(run(true, true, touch.clone()), (false, false));
+        assert!(!started.exists(), "a step began after the interrupt");
+        // Nor is it begun and stopped: one that can't start would come back.
+        let flag = Arc::new(CancelFlag::new());
+        flag.escalate();
+        let no_such = tmp.path().join("no-such-program");
+        assert!(!returns(false, move || drop(
+            flag.output(&mut Command::new(no_such))
+        )));
+        assert_eq!(run(false, true, touch.clone()), (true, true));
+        assert!(started.exists());
+        assert_eq!(run(false, true, "kill -INT $$".into()), (false, false));
+        // Every other command carries on as it always did.
+        assert_eq!(run(true, false, touch), (true, true));
+        assert_eq!(run(false, false, "kill -INT $$".into()), (true, true));
+    }
+
+    /// A git forked while the signal goes out doesn't get it.
+    #[test]
+    fn the_interrupt_reaches_a_child_that_was_born_too_late_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let begun = tmp.path().join("begun");
+        // Deaf to a SIGINT, as a shell is while it waits for what it runs.
+        let script = format!("trap '' INT; : >'{}'; sleep 60; exit 0", begun.display());
+        let child = Command::new("sh")
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(becomes(|| begun.exists()));
+        let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+        let flag = CancelFlag::new();
+        flag.escalate();
+        assert!(!returns(false, move || drop(flag.wait(child))));
+        // Dead and reaped.
+        assert!(
+            becomes(|| nix::sys::signal::kill(pid, None).is_err()),
+            "the child went on"
+        );
+    }
+
+    /// A failed call whose status is gone waits for a signal that is on its
+    /// way, and then goes on.
+    #[test]
+    fn settling_waits_for_an_interrupt_that_is_about_to_be_noticed() {
+        let settles = |interrupted: bool| {
+            let flag = Arc::new(CancelFlag::new());
+            let late = Arc::clone(&flag);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                if interrupted {
+                    late.escalate();
+                }
+            });
+            returns(!interrupted, move || {
+                GitCommand::new(true).with_interrupt(Some(&flag)).settle();
+            })
+        };
+        assert!(settles(false), "an ordinary failure is reported");
+        assert!(!settles(true), "one that the interrupt caused is not");
     }
 }
 

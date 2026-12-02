@@ -9,8 +9,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, Borders, Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation,
-        ScrollbarState, Tabs,
+        Block, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
+        ScrollbarOrientation, ScrollbarState, Tabs,
     },
 };
 
@@ -212,11 +212,13 @@ fn render_split_body(
         .split(area);
 
     let tab = state.current_tab();
-    render_worktree_list(state.focus, tab, state.active_tab, mode, frame, chunks[0]);
+    let offset = render_worktree_list(state.focus, tab, state.active_tab, mode, frame, chunks[0]);
+    state.tabs[state.active_tab].list_offset = offset;
     render_preview(state, mode, highlighter, frame, chunks[1]);
 }
 
-/// Render the worktree list panel (left).
+/// Render the worktree list panel (left), scrolled so the cursor is in view.
+/// Returns the first entry shown.
 fn render_worktree_list(
     focus: FocusPanel,
     tab: &FileTabState,
@@ -224,7 +226,7 @@ fn render_worktree_list(
     mode: &mut dyn PickerMode,
     frame: &mut Frame,
     area: Rect,
-) {
+) -> usize {
     let is_focused = focus == FocusPanel::WorktreeList;
     let border_color = if is_focused { ACCENT } else { DIM };
 
@@ -341,7 +343,11 @@ fn render_worktree_list(
         .collect();
 
     let list = List::new(items).block(block);
-    frame.render_widget(list, area);
+    let mut list_state = ListState::default()
+        .with_offset(tab.list_offset)
+        .with_selected(Some(tab.list_cursor));
+    frame.render_stateful_widget(list, area, &mut list_state);
+    list_state.offset()
 }
 
 /// Render the file preview panel (right).

@@ -42,6 +42,11 @@ everything below describes that mode alone:
   * Paths that are not inside a Git repository are refused: there are no files
     to delete. The default removal has no such requirement — it drops a
     catalog entry whatever state the recorded directory is in.
+  * On a terminal, progress is a table that follows the rows being worked on
+    until you scroll it with the arrow keys or j/k, PgUp/PgDn, or g/G. However
+    the run ends, the whole table is then printed as ordinary output, with a
+    count of what became of its rows. Ctrl+C starts nothing new, prints the
+    table as it stands, and exits with 130.
 "#)]
 pub struct Args {
     #[arg(
@@ -629,6 +634,7 @@ fn run_sequential(
             &settings.remote,
             main_worktree_path,
             &tx,
+            None,
         );
         let line = match &msg {
             TaskMessage::Removed => "removed".to_string(),
@@ -693,7 +699,7 @@ fn run_sequential(
         crate::hooks::trust_skip::flush_pending_notice(&target.bare_git_dir, &mut notice_output);
     }
 
-    let (bare_status, bare_msg) = execute_remove_bare_task(target);
+    let (bare_status, bare_msg) = execute_remove_bare_task(target, None);
     let bare_line = match &bare_msg {
         TaskMessage::Removed => "removed".to_string(),
         TaskMessage::Failed(e) => e.clone(),
@@ -812,21 +818,6 @@ fn main_worktree_path(
         .map(|w| w.path.as_path())
 }
 
-/// Reserve viewport rows for hook sub-rows: at most 2 hooks per worktree
-/// (pre-remove + post-remove), with a couple of job sub-rows each. We
-/// over-allocate because the inline ratatui viewport cannot grow.
-///
-/// Always allocates the per-worktree slack regardless of verbosity: hooks
-/// during `daft repo remove` may be doing critical teardown (docker, networks,
-/// mounts) and the user shouldn't have to pass `-v` to see them run.
-///
-/// Uses saturating arithmetic so absurdly large worktree counts (>16k) don't
-/// overflow `u16` — the viewport just clamps to its max.
-fn hook_viewport_budget(worktrees_len: usize) -> u16 {
-    let total = worktrees_len.saturating_mul(4).saturating_add(5);
-    total.try_into().unwrap_or(u16::MAX)
-}
-
 fn run_tui(
     target: &crate::core::worktree::remove_repo::RepoTarget,
     worktrees: &[crate::core::worktree::remove_repo::WorktreeEntry],
@@ -890,8 +881,11 @@ fn run_tui(
     let remote_name_for_tasks = Arc::clone(&remote_name_arc);
     let main_worktree_path_for_tasks = Arc::clone(&main_worktree_path_arc);
 
+    let interrupt = Arc::new(crate::git::cancel::CancelFlag::new());
+    let interrupt_for_tasks = Arc::clone(&interrupt);
+
     let orchestrator = std::thread::spawn(move || {
-        let executor = DagExecutor::new(dag, tx);
+        let executor = DagExecutor::new(dag, tx).with_cancel(Arc::clone(&interrupt_for_tasks));
         executor.run(
             move |task: &SyncTask,
                   outcomes: &HashSet<TaskOutcome>|
@@ -921,11 +915,13 @@ fn run_tui(
                             &remote_name_for_tasks,
                             main_worktree_path_for_tasks.as_deref(),
                             &tx_for_tasks,
+                            Some(&interrupt_for_tasks),
                         );
                         (s, m, outcomes.clone())
                     }
                     TaskId::RemoveBare => {
-                        let (s, m) = execute_remove_bare_task(&target_for_tasks);
+                        let (s, m) =
+                            execute_remove_bare_task(&target_for_tasks, Some(&interrupt_for_tasks));
                         (s, m, outcomes.clone())
                     }
                     _ => (
@@ -939,7 +935,6 @@ fn run_tui(
     });
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let extra_rows = hook_viewport_budget(worktrees.len());
     // Bump verbosity to at least 1 so hook sub-rows render in the TUI. For
     // `daft repo remove`, hooks may be doing critical teardown (docker,
     // networks, mounts) and the user shouldn't have to pass `-v` to see them.
@@ -957,7 +952,6 @@ fn run_tui(
             columns: None,
             columns_explicit: false,
             sort_spec: None,
-            extra_rows,
             verbosity: table_verbosity,
             pin_default_branch: false,
             partition_by_owner: false,
@@ -970,7 +964,8 @@ fn run_tui(
             forge_prs: None,
         },
         None,
-    );
+    )
+    .with_interrupt(interrupt);
     let completed = table.run()?;
 
     orchestrator
@@ -1412,33 +1407,6 @@ mod tests {
             info.branch_creation_timestamp.is_some(),
             "branch_creation_timestamp must be populated for non-detached worktrees so the Age column has data",
         );
-    }
-
-    #[test]
-    fn hook_viewport_budget_nonzero_for_default_verbosity() {
-        // Bug 3: hook viewport must be allocated regardless of verbosity, so
-        // hook progress is visible at the default `verbose=0`.
-        assert!(
-            hook_viewport_budget(0) > 0,
-            "budget must reserve baseline rows even with no worktrees"
-        );
-        assert!(
-            hook_viewport_budget(2) > hook_viewport_budget(0),
-            "budget must scale with worktree count"
-        );
-        assert_eq!(hook_viewport_budget(2), 5 + 2 * 4);
-    }
-
-    #[test]
-    fn hook_viewport_budget_saturates_on_huge_input() {
-        // PR-review hardening: a wildly large worktree count must clamp to
-        // `u16::MAX` rather than overflow. The previous unchecked
-        // `worktrees_len as u16 * 4` would panic in debug for >16383 and wrap
-        // silently in release.
-        assert_eq!(hook_viewport_budget(usize::MAX), u16::MAX);
-        assert_eq!(hook_viewport_budget(u16::MAX as usize), u16::MAX);
-        // Just below the saturation threshold should still scale linearly.
-        assert_eq!(hook_viewport_budget(100), 5 + 100 * 4);
     }
 
     #[test]

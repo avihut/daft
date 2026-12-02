@@ -13,6 +13,7 @@
 #                       test_exec_verbose_toggle.sh  the rail's verbose toggle
 #                                                 (needs a controlling tty)
 #                       test_list_esc.sh          Esc abandoning slow list cells
+#                       test_live_table.sh        the live tables' exit print
 #                       test_sync_governor.sh     SIGSTOP/CONT/KILL reaping of a
 #                                                 process group
 #   signals / timing    test_sync_cancel.sh       kill-delivered SIGINT/TERM
@@ -42,6 +43,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/test_rail_pty.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/test_config_tui.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/test_exec_verbose_toggle.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/test_list_esc.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/test_live_table.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/test_sync_governor.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/test_sync_cancel.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/test_merge_gate_lane.sh"
@@ -142,6 +144,7 @@ run_all_integration_tests() {
     run_config_tui_tests
     run_exec_verbose_toggle_tests
     run_list_esc_tests
+    run_live_table_tests
     run_sync_governor_tests
 
     # Signals / timing

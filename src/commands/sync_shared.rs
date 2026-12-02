@@ -43,8 +43,9 @@ pub fn execute_prune_task(
     hooks_config: &HooksConfig,
     tx: &std::sync::mpsc::Sender<DagEvent>,
     merged_witness: &Arc<dyn crate::core::worktree::ports::ForgeMergedWitness>,
+    interrupt: Option<&Arc<crate::git::cancel::CancelFlag>>,
 ) -> (TaskStatus, TaskMessage) {
-    let git = GitCommand::new(false);
+    let git = GitCommand::new(false).with_interrupt(interrupt);
     let ctx = prune::PruneContext {
         git: &git,
         project_root: project_root.to_path_buf(),
@@ -72,7 +73,8 @@ pub fn execute_prune_task(
             );
         }
     };
-    let mut sink = TuiBridge::new(executor, tx.clone(), branch_name.to_string());
+    let mut sink =
+        TuiBridge::new(executor, tx.clone(), branch_name.to_string()).with_interrupt(interrupt);
     match prune::prune_single_branch(
         &ctx,
         branch_name,
@@ -272,13 +274,14 @@ pub fn run_fetch_phase(
     tx: &std::sync::mpsc::Sender<DagEvent>,
     remote: &str,
     cancel: Option<&std::sync::Arc<crate::git::cancel::CancelFlag>>,
+    interrupt: Option<&std::sync::Arc<crate::git::cancel::CancelFlag>>,
 ) -> bool {
     let _ = tx.send(DagEvent::TaskStarted {
         phase: OperationPhase::Fetch,
         branch_name: String::new(),
     });
 
-    let mut fetch_git = GitCommand::new(false);
+    let mut fetch_git = GitCommand::new(false).with_interrupt(interrupt);
     if let Some(cancel) = cancel {
         fetch_git = fetch_git.with_cancel(std::sync::Arc::clone(cancel));
     }
@@ -459,7 +462,15 @@ pub fn execute_remove_worktree_task(
     remote_name: &str,
     main_worktree_path: Option<&std::path::Path>,
     tx: &mpsc::Sender<DagEvent>,
+    interrupt: Option<&crate::git::cancel::CancelFlag>,
 ) -> (TaskStatus, TaskMessage) {
+    // Nothing destructive begins once the run is interrupted.
+    let hold = || {
+        if let Some(interrupt) = interrupt {
+            interrupt.hold_if_cancelled();
+        }
+    };
+    hold();
     let label = entry.branch.clone().unwrap_or_else(|| "(detached)".into());
     let source_worktree = main_worktree_path.unwrap_or(&target.project_root);
 
@@ -474,7 +485,8 @@ pub fn execute_remove_worktree_task(
         &label,
     );
 
-    let outcome = remove_repo::remove_worktree_filesystem(target, &entry.path);
+    hold();
+    let outcome = remove_repo::remove_worktree_filesystem(target, &entry.path, interrupt);
     if let Err(e) = outcome {
         return (
             TaskStatus::Failed,
@@ -497,8 +509,11 @@ pub fn execute_remove_worktree_task(
 }
 
 /// Execute the terminal `RemoveBare` task.
-pub fn execute_remove_bare_task(target: &RepoTarget) -> (TaskStatus, TaskMessage) {
-    match remove_repo::remove_bare_directory(target) {
+pub fn execute_remove_bare_task(
+    target: &RepoTarget,
+    interrupt: Option<&crate::git::cancel::CancelFlag>,
+) -> (TaskStatus, TaskMessage) {
+    match remove_repo::remove_bare_directory(target, interrupt) {
         Ok(()) => (TaskStatus::Succeeded, TaskMessage::Removed),
         Err(e) => (
             TaskStatus::Failed,

@@ -36,7 +36,10 @@ commands/<thing>.rs    Entry point. Owns the event loop only when not using
         │
         ▼
 src/output/tui/
-  mod.rs               Public entry points + inline viewport setup.
+  mod.rs               Public entry points.
+  window.rs            Sheet: a screen laid out as lines. The live region draws
+                        the part that fits and the exit print writes all of it,
+                        through one paint function.
   presenter.rs         Adapts hook lifecycle into DagEvent over mpsc::Sender.
                         Used by sync/prune to feed live state into the renderer.
   driver.rs            Synchronous event loop. Reads keys, updates TuiState,
@@ -188,10 +191,19 @@ locks them to one palette.
 
 daft uses **both** depending on context:
 
-- **Inline viewport** (`src/output/tui/mod.rs`) for the sync/prune progress
-  table. The terminal stays in the normal scrollback; the table updates in
-  place and stays in history when done. Use this for live progress that the
-  user wants to scroll back to later.
+- **Inline region** (`src/output/tui/driver.rs`) for the live tables. It is
+  never taller than the terminal and reopens to grow. On every exit path it is
+  erased and the whole table is printed as ordinary lines, so nothing depends on
+  what fitted. A screen implements `LiveScreen::sheet`; it never sizes a
+  viewport, reserves rows or places the cursor. Erase line by line: tmux moves
+  the screen into scrollback when an erase starts at its top.
+  Rows that don't fit scroll between the pinned lines (`window.rs::Scroll`), and
+  a phased screen names the rows to follow in `Sheet::follow`.
+- **Ctrl-C in a live table that changes things** without raw mode
+  (`OperationTable::with_interrupt`): the keys come through `term_guard`, so
+  Ctrl-C stays a real SIGINT. It cancels a `CancelFlag` and `run()` never
+  returns. A worker checks the flag before each step it must not start, and
+  `hold_if_cancelled()` parks it there.
 - **Alternate screen** (`shared_picker/`) for interactive pickers. Full-screen
   takeover, restored on exit. Use this when the screen is a navigable UI, not
   a transcript.

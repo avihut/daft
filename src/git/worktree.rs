@@ -55,8 +55,8 @@ impl GitCommand {
 
         cmd.arg(path).arg(branch);
 
-        let output = cmd
-            .output()
+        let output = self
+            .output(&mut cmd)
             .context("Failed to execute git worktree add command")?;
 
         if !output.status.success() {
@@ -162,8 +162,8 @@ impl GitCommand {
 
         cmd.arg(path);
 
-        let output = cmd
-            .output()
+        let output = self
+            .output(&mut cmd)
             .context("Failed to execute git worktree remove command")?;
 
         if !output.status.success() {
@@ -185,9 +185,8 @@ impl GitCommand {
     /// (CLAUDE.md's Test Hygiene rule; the `daft push` hook cwd depends on it).
     pub fn worktree_list_porcelain(&self) -> Result<String> {
         let cwd = std::env::current_dir().context("Could not determine the current directory")?;
-        let output = git_command_at(&cwd)
-            .args(["worktree", "list", "--porcelain"])
-            .output()
+        let output = self
+            .output(git_command_at(&cwd).args(["worktree", "list", "--porcelain"]))
             .context("Failed to execute git worktree list command")?;
 
         if !output.status.success() {

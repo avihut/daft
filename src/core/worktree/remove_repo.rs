@@ -152,21 +152,30 @@ pub enum RemoveWorktreeOutcome {
 pub fn remove_worktree_filesystem(
     target: &RepoTarget,
     worktree_path: &Path,
+    interrupt: Option<&crate::git::cancel::CancelFlag>,
 ) -> Result<RemoveWorktreeOutcome> {
-    let try_git_remove = std::process::Command::new("git")
-        .arg("--git-dir")
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("--git-dir")
         .arg(&target.bare_git_dir)
         .args(["worktree", "remove", "--force"])
-        .arg(worktree_path)
-        .output()
-        .context("git worktree remove failed to launch")?;
+        .arg(worktree_path);
+    let run = |cmd: &mut std::process::Command| match interrupt {
+        Some(interrupt) => interrupt.output(cmd),
+        None => cmd.output(),
+    };
+    let try_git_remove = run(&mut cmd).context("git worktree remove failed to launch")?;
 
     if try_git_remove.status.success() && !worktree_path.exists() {
         return Ok(RemoveWorktreeOutcome::Removed);
     }
 
+    // A git that was killed is no reason to delete the directory some other
+    // way: whoever did it wanted this to stop.
+    if interrupt.is_some() && try_git_remove.status.code().is_none() {
+        bail!("git worktree remove was killed");
+    }
     if worktree_path.exists() {
-        std::fs::remove_dir_all(worktree_path)
+        remove_dir_all(worktree_path, interrupt)
             .with_context(|| format!("rm -rf {} failed", worktree_path.display()))?;
     }
     // `worktree prune` runs after we've already removed the bare git dir in
@@ -174,14 +183,77 @@ pub fn remove_worktree_filesystem(
     // bare dir). The binary then errors with "fatal: not a git repository"
     // on stderr — harmless, since this is a best-effort `_ = …` call, but
     // noisy in test logs. Redirect both streams so the cleanup is silent.
-    let _ = std::process::Command::new("git")
+    let _ = run(std::process::Command::new("git")
         .arg("--git-dir")
         .arg(&target.bare_git_dir)
         .args(["worktree", "prune"])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+        .stderr(std::process::Stdio::null()));
     Ok(RemoveWorktreeOutcome::RemovedViaFallback)
+}
+
+/// `std::fs::remove_dir_all` for a run that an interrupt ends: it stops at the
+/// next entry, where dying on the spot would have stopped it.
+fn remove_dir_all(
+    path: &Path,
+    interrupt: Option<&crate::git::cancel::CancelFlag>,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(interrupt) = interrupt
+        && path.symlink_metadata()?.is_dir()
+    {
+        let dir = Some(nix::dir::Type::Directory);
+        remove_entry(nix::fcntl::AT_FDCWD, path.as_os_str(), dir, interrupt)?;
+        interrupt.hold_if_cancelled();
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    let _ = interrupt;
+    std::fs::remove_dir_all(path)
+}
+
+/// One entry and what is in it, by descriptor and without following links, as
+/// std does it.
+#[cfg(unix)]
+fn remove_entry(
+    parent: std::os::fd::BorrowedFd,
+    name: &std::ffi::OsStr,
+    kind: Option<nix::dir::Type>,
+    interrupt: &crate::git::cancel::CancelFlag,
+) -> nix::Result<()> {
+    use nix::dir::{Dir, Type};
+    use nix::errno::Errno;
+    use nix::fcntl::OFlag;
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+    use std::os::{fd::AsFd, unix::ffi::OsStrExt};
+
+    interrupt.hold_if_cancelled();
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let dir = match kind {
+        None | Some(Type::Directory) => {
+            Dir::openat(parent, name, flags, nix::sys::stat::Mode::empty())
+        }
+        Some(_) => Err(Errno::ENOTDIR),
+    };
+    let mut dir = match dir {
+        Err(Errno::ENOTDIR | Errno::ELOOP) => {
+            return unlinkat(parent, name, UnlinkatFlags::NoRemoveDir);
+        }
+        dir => dir?,
+    };
+    for entry in dir.iter().collect::<nix::Result<Vec<_>>>()? {
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            let name = std::ffi::OsStr::from_bytes(name);
+            match remove_entry(dir.as_fd(), name, entry.file_type(), interrupt) {
+                // Someone else took it.
+                Ok(()) | Err(Errno::ENOENT) => {}
+                failed => return failed,
+            }
+        }
+    }
+    interrupt.hold_if_cancelled();
+    unlinkat(parent, name, UnlinkatFlags::RemoveDir)
 }
 
 /// Remove the bare git directory for `target`, remove the project root
@@ -195,14 +267,20 @@ pub fn remove_worktree_filesystem(
 ///
 /// Trust DB cleanup is best-effort — failures to load or save the database
 /// are swallowed because the repo is already gone at that point.
-pub fn remove_bare_directory(target: &RepoTarget) -> Result<()> {
+pub fn remove_bare_directory(
+    target: &RepoTarget,
+    interrupt: Option<&crate::git::cancel::CancelFlag>,
+) -> Result<()> {
+    if let Some(interrupt) = interrupt {
+        interrupt.hold_if_cancelled();
+    }
     // Tombstone the catalog entry while daft-id and the paths still exist —
     // removed repos stay addressable (`daft hooks jobs --repo`, re-clone by
     // name). Best-effort; if deletion fails below, the next in-repo command
     // resurrects the entry via lazy registration.
     crate::catalog::note_repo_removed(&target.bare_git_dir, &target.project_root);
     if target.bare_git_dir.exists() {
-        std::fs::remove_dir_all(&target.bare_git_dir)
+        remove_dir_all(&target.bare_git_dir, interrupt)
             .with_context(|| format!("rm -rf {} failed", target.bare_git_dir.display()))?;
     }
     // Remove project_root itself when empty (it is the layout boundary the
@@ -399,7 +477,7 @@ mod tests {
             bare_git_dir: bare.clone(),
             project_root: project.clone(),
         };
-        remove_bare_directory(&target).unwrap();
+        remove_bare_directory(&target, None).unwrap();
         assert!(!bare.exists(), "bare dir should be gone");
         assert!(!project.exists(), "empty project root should be cleaned up");
         assert!(
@@ -436,7 +514,7 @@ mod tests {
             bare_git_dir: bare.clone(),
             project_root: project.clone(),
         };
-        remove_bare_directory(&target).unwrap();
+        remove_bare_directory(&target, None).unwrap();
 
         assert!(!bare.exists(), "bare dir should be gone");
         assert!(!project.exists(), "empty project root should be removed");
@@ -468,12 +546,205 @@ mod tests {
             bare_git_dir: bare.clone(),
             project_root: project.clone(),
         };
-        remove_bare_directory(&target).unwrap();
+        remove_bare_directory(&target, None).unwrap();
         assert!(!bare.exists());
         assert!(
             project.exists(),
             "non-empty project root must not be removed"
         );
+    }
+
+    /// Everything goes and nothing outside does, as with the one in std.
+    #[cfg(unix)]
+    #[test]
+    fn an_interruptible_deletion_takes_the_tree_and_follows_no_link() {
+        use crate::git::cancel::CancelFlag;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "").unwrap();
+        let tree = tmp.path().join("tree");
+        std::fs::create_dir_all(tree.join("a/b/c")).unwrap();
+        for file in ["f", ".hidden", "a/f", "a/b/c/f"] {
+            std::fs::write(tree.join(file), "").unwrap();
+        }
+        symlink(&outside, tree.join("a/link")).unwrap();
+        symlink(tmp.path().join("nowhere"), tree.join("dangling")).unwrap();
+        let flag = CancelFlag::new();
+
+        remove_dir_all(&tree, Some(&flag)).unwrap();
+        assert!(!tree.exists());
+        assert!(outside.join("kept").exists());
+
+        let link = tmp.path().join("link");
+        symlink(&outside, &link).unwrap();
+        remove_dir_all(&link, Some(&flag)).unwrap();
+        assert!(link.symlink_metadata().is_err());
+        assert!(outside.join("kept").exists());
+
+        let missing = remove_dir_all(&tmp.path().join("missing"), Some(&flag)).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// Where std's refuses, this one does, for the same reason.
+    #[cfg(unix)]
+    #[test]
+    fn an_interruptible_deletion_fails_where_the_one_in_std_does() {
+        use crate::git::cancel::CancelFlag;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        type Setup = fn(&Path);
+        let cases: [(&str, Setup); 6] = [
+            ("a directory that can't be read", |tree| {
+                std::fs::create_dir_all(tree.join("shut/in")).unwrap();
+                let shut = std::fs::Permissions::from_mode(0o000);
+                std::fs::set_permissions(tree.join("shut"), shut).unwrap();
+            }),
+            ("a directory that can't be written to", |tree| {
+                std::fs::create_dir_all(tree.join("shut/in")).unwrap();
+                let shut = std::fs::Permissions::from_mode(0o500);
+                std::fs::set_permissions(tree.join("shut"), shut).unwrap();
+            }),
+            ("a deep tree", |tree| {
+                std::fs::create_dir_all(tree.join(["d"; 200].join("/"))).unwrap();
+            }),
+            ("a file", |tree| std::fs::write(tree, "").unwrap()),
+            ("a link to a directory", |tree| {
+                symlink(tree.parent().unwrap(), tree).unwrap();
+            }),
+            ("nothing", |_| {}),
+        ];
+        for (case, setup) in cases {
+            let outcome = |remove: &dyn Fn(&Path) -> std::io::Result<()>| {
+                let tmp = tempfile::tempdir().unwrap();
+                let tree = tmp.path().join("tree");
+                setup(&tree);
+                let result = remove(&tree).map_err(|e| e.raw_os_error());
+                let left = tree.symlink_metadata().is_ok();
+                let open = std::fs::Permissions::from_mode(0o700);
+                let _ = std::fs::set_permissions(tree.join("shut"), open);
+                (result, left)
+            };
+            let flag = CancelFlag::new();
+            assert_eq!(
+                outcome(&|tree| remove_dir_all(tree, Some(&flag))),
+                outcome(&|tree| std::fs::remove_dir_all(tree)),
+                "{case}"
+            );
+        }
+    }
+
+    /// What was a directory when it was listed and is a link by the time it is
+    /// opened: the link goes, what it points at stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_swapped_in_for_a_directory_is_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "").unwrap();
+        let swapped = tmp.path().join("swapped");
+        std::os::unix::fs::symlink(&outside, &swapped).unwrap();
+        remove_entry(
+            nix::fcntl::AT_FDCWD,
+            swapped.as_os_str(),
+            Some(nix::dir::Type::Directory),
+            &crate::git::cancel::CancelFlag::new(),
+        )
+        .unwrap();
+        assert!(swapped.symlink_metadata().is_err());
+        assert!(outside.join("kept").exists());
+    }
+
+    /// Entries that vanish while they are being deleted are not a failure.
+    #[cfg(unix)]
+    #[test]
+    fn two_deletions_of_one_tree_both_succeed() {
+        use crate::git::cancel::CancelFlag;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = tmp.path().join("tree");
+        for dir in 0..40 {
+            let dir = tree.join(dir.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            for file in 0..40 {
+                std::fs::write(dir.join(file.to_string()), "").unwrap();
+            }
+        }
+        let flag = CancelFlag::new();
+        let remove = || match remove_dir_all(&tree, Some(&flag)) {
+            // The other one had the root as well.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{e}"),
+            _ => {}
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(remove);
+            scope.spawn(remove);
+        });
+        assert!(!tree.exists());
+    }
+
+    /// An interrupt stops a deletion that is under way, as dying would have.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupt_stops_a_deletion_at_the_next_entry() {
+        use crate::git::cancel::CancelFlag;
+        use std::sync::Arc;
+
+        const FILES: usize = 2000;
+        let stopped_midway = || {
+            let tmp = tempfile::tempdir().unwrap();
+            let tree = tmp.path().join("tree/deep");
+            std::fs::create_dir_all(&tree).unwrap();
+            for n in 0..FILES {
+                std::fs::write(tree.join(n.to_string()), "").unwrap();
+            }
+            let first = std::fs::read_dir(&tree).unwrap().next().unwrap().unwrap();
+            let flag = Arc::new(CancelFlag::new());
+            let (on_worker, root) = (Arc::clone(&flag), tmp.path().join("tree"));
+            std::thread::spawn(move || remove_dir_all(&root, Some(&on_worker)));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while first.path().exists() && std::time::Instant::now() < deadline {}
+            flag.escalate();
+            let left = || std::fs::read_dir(&tree).map_or(0, |dir| dir.count());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let after = left();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            after > 0 && left() == after
+        };
+        // A loaded machine can finish it before this thread gets to interrupt.
+        assert!((0..10).any(|_| stopped_midway()));
+    }
+
+    /// The fallback that deletes the directory by hand is not for a run that
+    /// is being interrupted.
+    #[test]
+    fn an_interrupted_run_never_reaches_the_fallback_deletion() {
+        use crate::git::cancel::CancelFlag;
+
+        let remove = |flag: CancelFlag, wait: u64| {
+            let tmp = tempfile::tempdir().unwrap();
+            let worktree = tmp.path().join("wt");
+            std::fs::create_dir(&worktree).unwrap();
+            let target = RepoTarget {
+                bare_git_dir: tmp.path().join("not-a-repo.git"),
+                project_root: tmp.path().to_path_buf(),
+            };
+            let (path, (tx, rx)) = (worktree.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || {
+                // Git can't remove it: without an interrupt the fallback does.
+                let removed = remove_worktree_filesystem(&target, &path, Some(&flag));
+                let _ = tx.send(removed.is_ok());
+            });
+            let returned = rx.recv_timeout(std::time::Duration::from_secs(wait));
+            (returned.ok(), worktree.exists())
+        };
+        assert_eq!(remove(CancelFlag::new(), 30), (Some(true), false));
+        let interrupted = CancelFlag::new();
+        interrupted.escalate();
+        assert_eq!(remove(interrupted, 1), (None, true));
     }
 
     #[test]
@@ -492,7 +763,7 @@ mod tests {
         assert!(wt.exists(), "worktree was not created");
 
         let target = resolve_repo(Some(tmp.path())).unwrap();
-        let outcome = remove_worktree_filesystem(&target, &wt).unwrap();
+        let outcome = remove_worktree_filesystem(&target, &wt, None).unwrap();
         assert!(matches!(
             outcome,
             RemoveWorktreeOutcome::Removed | RemoveWorktreeOutcome::RemovedViaFallback

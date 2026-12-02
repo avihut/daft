@@ -161,7 +161,12 @@ sysinfo = { version = "0.40.0", default-features = false, features = ["system"] 
 libc = "0.2"
 # `fs` adds mkfifo/open for the governor's POSIX jobserver FIFO (#678).
 # `poll` adds the rail key listener's cancellable /dev/tty read (#729).
-nix = { version = "0.32", features = ["signal", "term", "fs", "poll"] }
+# `dir` is `repo remove`'s deletion, which an interrupt must be able to stop.
+nix = { version = "0.32", features = ["signal", "term", "fs", "poll", "dir"] }
+# Already in the tree through crossterm. Its `flag` module is the safe way to
+# raise a flag from a signal handler: `ctrlc` runs its own on a thread, which
+# can come too late (#1081).
+signal-hook = { version = "0.3.18", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.8"
