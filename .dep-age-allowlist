@@ -21,3 +21,10 @@
 # line per pinned version: every bump re-adds the new versions the day they cut.
 npm:@dumbshow/core@0.4.1
 npm:@dumbshow/vue@0.4.1
+
+# why: RUSTSEC-2026-0649 and RUSTSEC-2026-0650 are patched only in 1.0.157
+# (RUSTSEC-2026-0659 in 1.0.156); no older version carries the fixes, and
+# cargo-deny fails every PR until the lockfile has it. Published
+# 2026-12-07T03:08Z: remove this entry once it has aged past 7 days
+# (after 2026-12-14T03:08Z).
+cargo:serde_json@1.0.157
