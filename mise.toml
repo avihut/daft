@@ -27,7 +27,7 @@ cocogitto = "7.0.0"
 bun = "1.4.5"
 # node: the docs UI test runner (Playwright, docs:test:ui) is a Node
 # program — bunx respects its shebang. Pinned, so it bypasses the age gate.
-node = "26.13.1"
+node = "26.14.0"
 bat = "0.27.0"
 # neovim: opens test plans in the sandbox's `test-plan` helper
 # (mise-tasks/sandbox/_default runs `mise which nvim`). Pinned to a release on
@@ -37,7 +37,7 @@ bat = "0.27.0"
 # prefix is load-bearing: mise-tool-updates.yml's `--exclude neovim` does not
 # match "aqua:neovim/neovim", so the daily job bumps and re-locks it like any
 # other pin, after the 7d cooldown.
-"aqua:neovim/neovim" = "0.12.6"
+"aqua:neovim/neovim" = "0.12.7"
 # cargo-cooldown: optional supply-chain guard. Wraps `cargo
 # build|check|test|run|update` to refuse package versions younger than the
 # window in cooldown.toml. Doesn't gate `cargo add` directly — pair it with
@@ -50,7 +50,7 @@ bat = "0.27.0"
 # deny.toml. Pinned to lockfile version (matches the post-#498 convention
 # of pinning over "latest" to avoid per-install registry resolution and
 # trim a CI flake surface).
-"cargo:cargo-deny" = "0.22.2"
+"cargo:cargo-deny" = "0.22.3"
 
 [env]
 _.path = ["./target/release"]
