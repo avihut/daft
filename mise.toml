@@ -22,12 +22,12 @@ minimum_release_age = "7d"
 # cargo-from-source build (chicken-and-egg).
 "aqua:cargo-bins/cargo-binstall" = "1.29.0"
 rust = "1.95"
-lefthook = "2.3.1"
+lefthook = "2.3.2"
 cocogitto = "7.0.0"
 bun = "1.4.5"
 # node: the docs UI test runner (Playwright, docs:test:ui) is a Node
 # program — bunx respects its shebang. Pinned, so it bypasses the age gate.
-node = "26.14.0"
+node = "26.15.0"
 bat = "0.27.0"
 # neovim: opens test plans in the sandbox's `test-plan` helper
 # (mise-tasks/sandbox/_default runs `mise which nvim`). Pinned to a release on
