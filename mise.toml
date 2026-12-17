@@ -37,7 +37,7 @@ bat = "0.27.0"
 # prefix is load-bearing: mise-tool-updates.yml's `--exclude neovim` does not
 # match "aqua:neovim/neovim", so the daily job bumps and re-locks it like any
 # other pin, after the 7d cooldown.
-"aqua:neovim/neovim" = "0.12.7"
+"aqua:neovim/neovim" = "0.13.0"
 # cargo-cooldown: optional supply-chain guard. Wraps `cargo
 # build|check|test|run|update` to refuse package versions younger than the
 # window in cooldown.toml. Doesn't gate `cargo add` directly — pair it with
