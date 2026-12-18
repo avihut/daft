@@ -2,7 +2,7 @@
   "name": "daft-docs",
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
-    "@playwright/test": "1.65.2",
+    "@playwright/test": "1.66.0",
     "gray-matter": "^4.0.3",
     "vitepress": "^1.6.4"
   },
