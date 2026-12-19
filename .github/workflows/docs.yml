@@ -54,7 +54,7 @@ jobs:
       # invisible here otherwise (#931). Node 26 is Current until 2026-10-28
       # and Active LTS after, EOL 2029-04-30; that is a year more runway than
       # the 24 this replaced, which drops to Maintenance on 2026-10-20.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26"
 
