@@ -8,9 +8,11 @@
 use crate::coordinator::log_record::OutputKind;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -134,7 +136,16 @@ pub fn run_command(
     // timeout.  Previously the reads were sequential on the main thread,
     // which meant `wait_with_timeout` was unreachable until the child
     // closed its pipes -- effectively making the timeout dead code.
+    //
+    // Each thread owns a clone of `pipe_open` and drops it when it returns, so
+    // the channel disconnects at the moment both pipes are drained. That wakes
+    // `wait_child` right away instead of at its next poll.
+    let (pipe_open, pipes) = std::sync::mpsc::channel::<Infallible>();
+    let stdout_open = pipe_open.clone();
+    let stderr_open = pipe_open;
+
     let stdout_thread = std::thread::spawn(move || {
+        let _open = stdout_open;
         let mut content = String::new();
         if let Some(stdout) = stdout_handle {
             let reader = BufReader::new(stdout);
@@ -150,6 +161,7 @@ pub fn run_command(
     });
 
     let stderr_thread = std::thread::spawn(move || {
+        let _open = stderr_open;
         let mut content = String::new();
         if let Some(stderr) = stderr_handle {
             let reader = BufReader::new(stderr);
@@ -168,8 +180,7 @@ pub fn run_command(
     // cancel flag. Tearing the child's tree down (either path) closes the
     // pipes and unblocks the reader threads above; a timeout keeps escalating
     // until they have drained.
-    let drains_done = || stdout_thread.is_finished() && stderr_thread.is_finished();
-    let (outcome, survivors) = wait_child(&mut child, timeout, cancel, drains_done)
+    let (outcome, survivors) = wait_child(&mut child, timeout, cancel, &pipes)
         .with_context(|| format!("Command execution failed: {cmd}"))?;
 
     let stdout_content = stdout_thread.join().unwrap_or_default();
@@ -346,7 +357,23 @@ enum WaitOutcome {
     TimedOut(Duration),
 }
 
-/// Wait for a captured-output child, polling at 100ms intervals.
+/// The longest [`wait_child`] goes without looking at the cancel flag, the
+/// deadline, and the child.
+const MAX_POLL: Duration = Duration::from_millis(100);
+
+/// The first pause [`wait_child`] takes when a child has closed its output but
+/// isn't reapable yet.
+const MIN_POLL: Duration = Duration::from_millis(1);
+
+/// Wait for a captured-output child, returning as soon as it is done.
+///
+/// `pipes` disconnects once both output pipes are drained, which for almost
+/// every child happens as it exits. The wait blocks on that, so a 30ms hook
+/// takes 30ms, and wakes at least every [`MAX_POLL`] to look at the cancel flag
+/// and the deadline. Closed pipes don't prove an exit — the kernel closes them
+/// just before the child can be reaped, and a child may close its output and
+/// keep running — so from there it polls, backing off from [`MIN_POLL`] to
+/// [`MAX_POLL`].
 ///
 /// Honors two independent deadlines:
 /// - `cancel`: once the flag is raised, the child's process tree is torn
@@ -357,8 +384,8 @@ enum WaitOutcome {
 ///   [`TIMEOUT_HARD_GRACE`] has passed — and the wait returns
 ///   [`WaitOutcome::TimedOut`]. `None` waits forever (task jobs).
 ///
-/// The wait returns only once the child is reaped **and** `drains_done`
-/// reports its output pipes closed (the `ChildSupervisor::wait` contract): a
+/// The wait returns only once the child is reaped **and** `pipes` reports its
+/// output pipes closed (the `ChildSupervisor::wait` contract): a
 /// process the shell leaves behind can hold the pipes past the shell's exit,
 /// and returning early would hang the caller's reader join with nothing left
 /// to escalate against it. Both deadlines keep applying until then, so the
@@ -389,13 +416,14 @@ fn wait_child(
     child: &mut std::process::Child,
     timeout: Option<Duration>,
     cancel: Option<&crate::git::cancel::CancelFlag>,
-    drains_done: impl Fn() -> bool,
+    pipes: &Receiver<Infallible>,
 ) -> Result<(WaitOutcome, Vec<u32>)> {
     use std::thread;
     use std::time::Instant;
 
     let start = Instant::now();
-    let poll_interval = Duration::from_millis(100);
+    let mut drained = false;
+    let mut poll_interval = MIN_POLL;
     let mut cancelling = false;
     let mut timed_out: Option<Duration> = None;
     let mut exited: Option<ExitStatus> = None;
@@ -431,7 +459,7 @@ fn wait_child(
         }
 
         if let Some(status) = exited
-            && drains_done()
+            && drained
         {
             // A deadline teardown finishes before the wait returns.
             #[cfg(unix)]
@@ -485,7 +513,15 @@ fn wait_child(
                 }
             }
         }
-        thread::sleep(poll_interval);
+        if drained {
+            thread::sleep(poll_interval);
+            poll_interval = (poll_interval * 2).min(MAX_POLL);
+        } else {
+            drained = matches!(
+                pipes.recv_timeout(MAX_POLL),
+                Err(RecvTimeoutError::Disconnected)
+            );
+        }
     }
 }
 
@@ -1158,6 +1194,114 @@ mod tests {
         assert!(result.success);
         assert!(!result.cancelled);
         assert_eq!(result.stdout.trim(), "done");
+    }
+
+    /// Regression: the wait used to poll every 100ms, so every hook job took
+    /// at least that long however fast its script was.
+    #[test]
+    fn run_command_returns_as_soon_as_the_child_exits() {
+        let env = HashMap::new();
+        let dir = std::env::temp_dir();
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            let result = run_command(
+                "exit 0",
+                &env,
+                &dir,
+                Some(Duration::from_secs(30)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(result.success);
+        }
+        // 20 polls of 100ms are at least 2s; half of that leaves a loaded CI
+        // runner 50ms per spawn.
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "20 instant commands took {elapsed:?}"
+        );
+    }
+
+    /// Closed output pipes are not an exit: a child that closes them early is
+    /// still waited for, and its own status is reported.
+    #[test]
+    #[cfg(unix)]
+    fn run_command_waits_for_a_child_that_closed_its_output() {
+        let env = HashMap::new();
+        let dir = std::env::temp_dir();
+        let start = std::time::Instant::now();
+        let result = run_command(
+            "echo before; exec >&- 2>&-; sleep 0.3; exit 7",
+            &env,
+            &dir,
+            Some(Duration::from_secs(30)),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        assert_eq!(result.exit_code, Some(7));
+        assert_eq!(result.stdout.trim(), "before");
+        assert_eq!(result.timed_out, None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_timeout_applies_after_the_child_closed_its_output() {
+        let env = HashMap::new();
+        let dir = std::env::temp_dir();
+        let limit = Duration::from_millis(200);
+        let start = std::time::Instant::now();
+        let result = run_command(
+            "exec >&- 2>&-; sleep 30",
+            &env,
+            &dir,
+            Some(limit),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(result.timed_out, Some(limit));
+        assert_eq!(result.exit_code, Some(TIMED_OUT_EXIT_CODE));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_cancel_applies_after_the_child_closed_its_output() {
+        use crate::git::cancel::CancelFlag;
+        use std::sync::Arc;
+
+        let env = HashMap::new();
+        let dir = std::env::temp_dir();
+        let cancel = Arc::new(CancelFlag::new());
+        let flag = Arc::clone(&cancel);
+        let raiser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.escalate(); // 0 -> 1 (soft)
+        });
+
+        let start = std::time::Instant::now();
+        let result = run_command(
+            "exec >&- 2>&-; sleep 30",
+            &env,
+            &dir,
+            None,
+            None,
+            None,
+            Some(&cancel),
+        )
+        .unwrap();
+        raiser.join().ok();
+
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(result.cancelled);
+        assert_eq!(result.exit_code, Some(130));
     }
 
     #[test]
