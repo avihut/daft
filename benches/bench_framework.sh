@@ -49,6 +49,46 @@ setup_bench_env() {
     touch "$GIT_CONFIG_GLOBAL"
 }
 
+# Let daft run hooks in the benchmark repos, and only there.
+#
+# daft skips the hooks of an untrusted repo, and trust is stored in its config
+# dir. Point daft at throwaway dirs so trusting a fixture never touches the
+# developer's real trust database, and refuse to run on a binary that ignores
+# DAFT_*_DIR (a release build, or a system daft on PATH).
+setup_hooks_env() {
+    export DAFT_CONFIG_DIR="$TEMP_BASE/daft/config"
+    export DAFT_DATA_DIR="$TEMP_BASE/daft/data"
+    export DAFT_STATE_DIR="$TEMP_BASE/daft/state"
+
+    local key dirs
+    dirs="$(daft __dirs 2>/dev/null)" || dirs=""
+    for key in config data state; do
+        if ! grep -qF "$key"$'\t'"$TEMP_BASE/daft/$key" <<<"$dirs"; then
+            log_error "daft ignores its DAFT_*_DIR overrides; refusing to trust benchmark repos. Run: mise run dev"
+            exit 1
+        fi
+    done
+}
+
+# Print a command that fails unless hooks left their files in a worktree.
+# Pass it to hyperfine as --conclude: it runs after every timed run, outside
+# the measurement, and a failure aborts the benchmark.
+#
+# Usage: assert_hooks_ran <worktree> <post-clone|worktree-post-create>...
+assert_hooks_ran() {
+    local worktree="$1" hook marker checks=""
+    shift
+    for hook in "$@"; do
+        case "$hook" in
+            post-clone)           marker=".tool-versions" ;;
+            worktree-post-create) marker=".mise.local.toml" ;;
+            *) log_error "Unknown hook: $hook"; return 1 ;;
+        esac
+        checks+="${checks:+ && }test -e $worktree/$marker"
+    done
+    echo "{ $checks; } || { echo 'hooks did not run in $worktree' >&2; exit 1; }"
+}
+
 cleanup_bench() {
     rm -rf "$TEMP_BASE"
 }

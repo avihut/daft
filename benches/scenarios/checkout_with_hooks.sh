@@ -8,6 +8,7 @@ source "$SCRIPT_DIR/../bench_framework.sh"
 source "$SCRIPT_DIR/../fixtures/create_repo.sh"
 
 setup_bench_env
+setup_hooks_env
 
 for size in small medium large; do
     log "=== Checkout with hooks benchmark: $size ==="
@@ -32,6 +33,7 @@ rm -rf $ROOT/feature-branch-1 $ROOT/feature; \
 git -C $ROOT/.git worktree prune 2>/dev/null; true"
 
     eval "$SETUP_EXISTING"
+    daft hooks trust --force "$ROOT/main"
 
     # Git side: create worktree + manually replicate worktree-post-create hook with parallelism
     GIT_EXISTING="git -C $ROOT/.git worktree add $ROOT/feature-branch-1 feature/branch-1 2>/dev/null \
@@ -43,7 +45,9 @@ git -C $ROOT/.git worktree prune 2>/dev/null; true"
         "checkout-hooks-existing-${size}" \
         "$PREPARE_EXISTING" \
         "cd $ROOT/main && git-worktree-checkout feature/branch-1" \
-        "$GIT_EXISTING"
+        "$GIT_EXISTING" \
+        --conclude "$(assert_hooks_ran "$ROOT/feature/branch-1" worktree-post-create)" \
+        --conclude "$(assert_hooks_ran "$ROOT/feature-branch-1" worktree-post-create)"
 
     log_success "Checkout existing with hooks ($size) done"
 
@@ -54,14 +58,14 @@ git -C $ROOT/.git worktree prune 2>/dev/null; true"
 && git clone --bare file://$FIXTURE $ROOT_NEW/.git 2>/dev/null \
 && git -C $ROOT_NEW/.git worktree add $ROOT_NEW/main main 2>/dev/null"
 
-    # The hook work leaves untracked files, so removal needs --force, and the
-    # branch can only be deleted once its worktree is pruned.
+    # The branch can only be deleted once its worktree is pruned.
     PREPARE_NEW="git -C $ROOT_NEW/.git worktree remove --force $ROOT_NEW/bench-new 2>/dev/null; \
 rm -rf $ROOT_NEW/bench-new; \
 git -C $ROOT_NEW/.git worktree prune 2>/dev/null; \
 git -C $ROOT_NEW/.git branch -D bench-new 2>/dev/null; true"
 
     eval "$SETUP_NEW"
+    daft hooks trust --force "$ROOT_NEW/main"
 
     # Git side: create worktree with new branch + manual hook work
     GIT_NEW="git -C $ROOT_NEW/.git worktree add -b bench-new $ROOT_NEW/bench-new 2>/dev/null \
@@ -73,7 +77,9 @@ git -C $ROOT_NEW/.git branch -D bench-new 2>/dev/null; true"
         "checkout-hooks-new-branch-${size}" \
         "$PREPARE_NEW" \
         "cd $ROOT_NEW/main && git-worktree-checkout -b bench-new" \
-        "$GIT_NEW"
+        "$GIT_NEW" \
+        --conclude "$(assert_hooks_ran "$ROOT_NEW/bench-new" worktree-post-create)" \
+        --conclude "$(assert_hooks_ran "$ROOT_NEW/bench-new" worktree-post-create)"
 
     log_success "Checkout new branch with hooks ($size) done"
 done

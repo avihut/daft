@@ -7,6 +7,7 @@ source "$SCRIPT_DIR/../bench_framework.sh"
 source "$SCRIPT_DIR/../fixtures/create_repo.sh"
 
 setup_bench_env
+setup_hooks_env
 
 for size in small medium large; do
     log "=== Clone with hooks benchmark: $size ==="
@@ -16,8 +17,9 @@ for size in small medium large; do
 
     DEST="$TEMP_BASE/clone-hooks-run-${size}"
 
-    # daft side: hooks run automatically
-    DAFT_CMD="mkdir -p $DEST/daft && cd $DEST/daft && git-worktree-clone -q file://$REPO"
+    # daft side: --trust-hooks, because a fresh clone is untrusted and daft
+    # would skip its hooks. The trust write is part of the timed run.
+    DAFT_CMD="mkdir -p $DEST/daft && cd $DEST/daft && git-worktree-clone -q --trust-hooks file://$REPO"
 
     # git side: clone + manually replicate hook work with parallelism
     GIT_CMD="git clone --bare file://$REPO $DEST/git-repo/.git 2>/dev/null \
@@ -32,7 +34,9 @@ for size in small medium large; do
         "clone-hooks-${size}" \
         "rm -rf $DEST" \
         "$DAFT_CMD" \
-        "$GIT_CMD"
+        "$GIT_CMD" \
+        --conclude "$(assert_hooks_ran "$DEST/daft/fixture-clone-hooks-${size}" post-clone worktree-post-create)" \
+        --conclude "$(assert_hooks_ran "$DEST/git-repo/main" post-clone worktree-post-create)"
 
     log_success "Clone with hooks ($size) done"
 done

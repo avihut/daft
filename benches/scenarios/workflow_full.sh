@@ -9,6 +9,7 @@ source "$SCRIPT_DIR/../bench_framework.sh"
 source "$SCRIPT_DIR/../fixtures/create_repo.sh"
 
 setup_bench_env
+setup_hooks_env
 
 for size in small medium large; do
     log "=== Full workflow benchmark: $size ==="
@@ -20,10 +21,10 @@ for size in small medium large; do
     DAFT_REPO="$DEST/daft/fixture-workflow-${size}"
 
     # DAFT side: sequential (as daft works — each command runs from inside a worktree)
-    # Hooks fire automatically on clone and each checkout -b.
+    # --trust-hooks makes hooks fire on the clone and on each checkout -b.
     # Prune removes feature-a and feature-b.
     # The contained layout matches the git side: a bare repo with worktrees inside.
-    DAFT_CMD="mkdir -p $DEST/daft && cd $DEST/daft && git-worktree-clone -q --layout contained file://$REPO \
+    DAFT_CMD="mkdir -p $DEST/daft && cd $DEST/daft && git-worktree-clone -q --trust-hooks --layout contained file://$REPO \
 && cd $DAFT_REPO/main \
 && git-worktree-checkout -b feature-a \
 && git-worktree-checkout -b feature-b \
@@ -39,6 +40,11 @@ for size in small medium large; do
     echo \"export PROJECT_ROOT=\$(pwd)\" > $DEST/git-repo/main/.envrc & \
     touch $DEST/git-repo/main/.tool-versions & \
     wait; sleep 0.05 \
+) \
+&& ( \
+    echo \"export WORKTREE=\$(pwd)\" > $DEST/git-repo/main/.envrc & \
+    touch $DEST/git-repo/main/.mise.local.toml & \
+    wait; sleep 0.03 \
 ) \
 && ( \
     git -C $DEST/git-repo/.git worktree add -b feature-a $DEST/git-repo/feature-a 2>/dev/null & \
@@ -62,7 +68,9 @@ for size in small medium large; do
         "workflow-full-${size}" \
         "rm -rf $DEST" \
         "$DAFT_CMD" \
-        "$GIT_CMD"
+        "$GIT_CMD" \
+        --conclude "$(assert_hooks_ran "$DAFT_REPO/main" post-clone worktree-post-create) && $(assert_hooks_ran "$DAFT_REPO/feature-c" worktree-post-create)" \
+        --conclude "$(assert_hooks_ran "$DEST/git-repo/main" post-clone worktree-post-create) && $(assert_hooks_ran "$DEST/git-repo/feature-c" worktree-post-create)"
 
     log_success "Full workflow ($size) done"
 done
