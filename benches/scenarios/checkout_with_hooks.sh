@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Benchmark: git-worktree-checkout / checkout-branch with hooks
+# Benchmark: git-worktree-checkout (existing and -b) with hooks
 # vs manual git worktree add + manual hook work with parallelism
 set -euo pipefail
 
@@ -54,9 +54,11 @@ git -C $ROOT/.git worktree prune 2>/dev/null; true"
 && git clone --bare file://$FIXTURE $ROOT_NEW/.git 2>/dev/null \
 && git -C $ROOT_NEW/.git worktree add $ROOT_NEW/main main 2>/dev/null"
 
-    PREPARE_NEW="git -C $ROOT_NEW/.git worktree remove $ROOT_NEW/bench-new 2>/dev/null; \
-git -C $ROOT_NEW/.git worktree prune 2>/dev/null; \
+    # The hook work leaves untracked files, so removal needs --force, and the
+    # branch can only be deleted once its worktree is pruned.
+    PREPARE_NEW="git -C $ROOT_NEW/.git worktree remove --force $ROOT_NEW/bench-new 2>/dev/null; \
 rm -rf $ROOT_NEW/bench-new; \
+git -C $ROOT_NEW/.git worktree prune 2>/dev/null; \
 git -C $ROOT_NEW/.git branch -D bench-new 2>/dev/null; true"
 
     eval "$SETUP_NEW"
@@ -70,7 +72,7 @@ git -C $ROOT_NEW/.git branch -D bench-new 2>/dev/null; true"
     bench_compare \
         "checkout-hooks-new-branch-${size}" \
         "$PREPARE_NEW" \
-        "cd $ROOT_NEW/main && git-worktree-checkout-branch bench-new" \
+        "cd $ROOT_NEW/main && git-worktree-checkout -b bench-new" \
         "$GIT_NEW"
 
     log_success "Checkout new branch with hooks ($size) done"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Benchmark: git-worktree-checkout / checkout-branch vs manual git worktree add
+# Benchmark: git-worktree-checkout (existing and -b) vs manual git worktree add
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -60,7 +60,7 @@ git -C $ROOT_NEW/.git branch -D bench-new 2>/dev/null; true"
     bench_compare \
         "checkout-new-branch-${size}" \
         "$PREPARE_NEW" \
-        "cd $ROOT_NEW/main && git-worktree-checkout-branch bench-new" \
+        "cd $ROOT_NEW/main && git-worktree-checkout -b bench-new" \
         "git -C $ROOT_NEW/.git worktree add -b bench-new $ROOT_NEW/bench-new 2>/dev/null"
 
     log_success "Checkout new branch ($size) done"

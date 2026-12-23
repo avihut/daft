@@ -147,3 +147,8 @@ if [[ $FAILED -gt 0 ]]; then
 fi
 log "Results: $RESULTS_DIR/"
 log "Summary: $SUMMARY"
+
+# A failed scenario must fail the run, or CI stays green on missing results.
+if [[ $FAILED -gt 0 ]]; then
+    exit 1
+fi
