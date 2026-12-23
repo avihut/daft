@@ -56,7 +56,13 @@ create_bare_repo() {
     rm -rf "$work"
 }
 
-# Create a bare repo that has daft hooks for post-clone and worktree-post-create.
+# Create a bare repo that has daft hooks for post-clone and worktree-post-create,
+# on every branch: daft reads hooks from the worktree it creates, so a branch
+# without them would silently benchmark no hook at all.
+#
+# The files the hooks write are gitignored, as they would be in a real repo.
+# Untracked, they would be carried into the next `checkout -b` and would block
+# `git worktree remove`, adding work to one side only.
 create_bare_repo_with_hooks() {
     local dest="$1"
     local size="${2:-small}"
@@ -88,9 +94,16 @@ sleep 0.03
 HOOK
         chmod +x .daft/hooks/worktree-post-create
 
-        git add .daft
+        printf '%s\n' .envrc .tool-versions .mise.local.toml > .gitignore
+
+        git add .daft .gitignore
         git commit -m "Add daft hooks" >/dev/null
-        git push >/dev/null 2>&1
+
+        for branch in $(git for-each-ref --format='%(refname:lstrip=3)' refs/remotes/origin/feature); do
+            git checkout -q -b "$branch" "origin/$branch"
+            git merge -q --no-edit main >/dev/null
+        done
+        git push -q origin --all >/dev/null 2>&1
     )
     rm -rf "$inject"
 }
