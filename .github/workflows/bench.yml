@@ -54,15 +54,20 @@ jobs:
         run: mise run dev
 
       - name: Run benchmarks
+        id: bench
         run: mise run bench
 
+      # Publish what the passing scenarios measured even when one fails; the
+      # failed step above still turns the job red.
       - name: Package results
+        if: ${{ !cancelled() && steps.bench.outcome != 'skipped' }}
         run: |
           COMMIT=$(git rev-parse --short HEAD)
           DATE=$(date -u '+%Y-%m-%d')
           benches/package_results.sh "/tmp/bench-${DATE}-${COMMIT}.json"
 
       - name: Push to daft-benchmarks
+        if: ${{ !cancelled() && steps.bench.outcome != 'skipped' }}
         env:
           BENCH_REPO_TOKEN: ${{ secrets.BENCH_REPO_TOKEN }}
         run: |

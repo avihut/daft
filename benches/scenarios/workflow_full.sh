@@ -20,13 +20,14 @@ for size in small medium large; do
     DAFT_REPO="$DEST/daft/fixture-workflow-${size}"
 
     # DAFT side: sequential (as daft works — each command runs from inside a worktree)
-    # Hooks fire automatically on clone and each checkout-branch.
+    # Hooks fire automatically on clone and each checkout -b.
     # Prune removes feature-a and feature-b.
-    DAFT_CMD="mkdir -p $DEST/daft && cd $DEST/daft && git-worktree-clone -q file://$REPO \
+    # The contained layout matches the git side: a bare repo with worktrees inside.
+    DAFT_CMD="mkdir -p $DEST/daft && cd $DEST/daft && git-worktree-clone -q --layout contained file://$REPO \
 && cd $DAFT_REPO/main \
-&& git-worktree-checkout-branch feature-a \
-&& git-worktree-checkout-branch feature-b \
-&& git-worktree-checkout-branch feature-c \
+&& git-worktree-checkout -b feature-a \
+&& git-worktree-checkout -b feature-b \
+&& git-worktree-checkout -b feature-c \
 && rm -rf $DAFT_REPO/feature-a $DAFT_REPO/feature-b \
 && git-worktree-prune"
 
