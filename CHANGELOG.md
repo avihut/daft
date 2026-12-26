@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.28.5](https://github.com/avihut/daft/compare/v1.28.4...v1.28.5) - 2026-12-26
+
+
+### Bug Fixes
+
+- **deps**: Clear serde_json advisories and yanked serde, pin-project-lite blocking every PR (#1103)
+
+
+### Performance
+
+- **hooks**: Return as soon as a hook finishes instead of polling every 100ms (#1121)
+
+
+### Testing
+
+- **hooks**: Restore DAFT_STATE_DIR after the jobs listing test (#1090)
 ## [1.28.4](https://github.com/avihut/daft/compare/v1.28.3...v1.28.4) - 2026-12-02
 
 
