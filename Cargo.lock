@@ -754,6 +754,7 @@ dependencies = [
  "regex",
  "rusqlite",
  "rusqlite_migration",
+ "scheduled-thread-pool",
  "serde",
  "serde_json",
  "serde_yaml",

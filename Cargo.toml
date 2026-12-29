@@ -155,6 +155,10 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 rusqlite_migration = "2.7"
 r2d2 = "0.8"
 r2d2_sqlite = "0.36"
+# r2d2's own executor, named directly so every pool can share one instance
+# (see `store::pool::connect_threads`). Keep on the version r2d2 resolves to:
+# the type crosses its public API.
+scheduled-thread-pool = "0.2.7"
 # Memory probe for the sync push resource governor (#678). `system` is the
 # only feature daft needs (RAM/swap + process RSS); the public API is fully
 # safe, keeping `forbid(unsafe_code)` intact — same precedent as `rusqlite`.

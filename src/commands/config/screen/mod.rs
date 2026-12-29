@@ -49,6 +49,7 @@ pub fn run(state: ScreenState) -> Result<()> {
 
     // Drop our hook so it does not follow the process into post-TUI code.
     let _ = std::panic::take_hook();
+    crate::broken_pipe::install_quiet_exit();
 
     outcome
 }

@@ -98,6 +98,7 @@
       - any-glob-to-any-file:
           - "src/output/**"
           - "src/interrupt.rs" # SIGINT dispatcher for progress surfaces (#651)
+          - "src/broken_pipe.rs" # quiet exit when stdout's reader is gone
 
 "area:docs":
   - changed-files:

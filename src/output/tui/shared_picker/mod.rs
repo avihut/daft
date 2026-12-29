@@ -165,6 +165,7 @@ pub fn run_collect_picker(uncollected: Vec<UncollectedFile>) -> Result<PickerOut
 
     // Restore the default panic hook
     let _ = std::panic::take_hook();
+    crate::broken_pipe::install_quiet_exit();
 
     outcome
 }
@@ -308,6 +309,7 @@ pub fn run_manage_picker(
 
     // Restore the default panic hook
     let _ = std::panic::take_hook();
+    crate::broken_pipe::install_quiet_exit();
 
     result
 }

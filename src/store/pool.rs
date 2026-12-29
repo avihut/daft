@@ -14,6 +14,11 @@
 //! `Connection` handle (r2d2_sqlite manages that). The custom connection
 //! manager applies daft's PRAGMA bring-up via the `connection` module so
 //! no consumer can accidentally skip security defaults.
+//!
+//! Opening a store must stay cheap in threads and connections, because the
+//! background log cleanup opens every store on the machine in one process:
+//! all pools share one set of threads ([`connect_threads`]), and a pool
+//! opens one reader up front, the rest on demand.
 
 use crate::store::connection::{READER_BUSY_TIMEOUT_MS, WRITER_BUSY_TIMEOUT_MS, bring_up};
 use crate::store::error::{Result, StoreError};
@@ -21,8 +26,51 @@ use crate::store::{migrate, paths};
 use r2d2::{ManageConnection, Pool as R2d2Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{Connection, OpenFlags};
+use scheduled_thread_pool::ScheduledThreadPool;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// How many threads open connections, for all pools together.
+const CONNECT_THREADS: usize = 3;
+
+/// The threads r2d2 opens connections on, shared by every pool in the
+/// process.
+///
+/// Left to its default, r2d2 starts three threads per pool, and they outlive
+/// the pool by up to 30 seconds. `daft __clean-logs` over a few thousand
+/// stores then hits the OS limit on threads per process and aborts.
+fn connect_threads() -> Arc<ScheduledThreadPool> {
+    static THREADS: OnceLock<Arc<ScheduledThreadPool>> = OnceLock::new();
+    Arc::clone(THREADS.get_or_init(|| {
+        Arc::new(
+            ScheduledThreadPool::builder()
+                .num_threads(CONNECT_THREADS)
+                .thread_name_pattern("daft-store-{}")
+                .build(),
+        )
+    }))
+}
+
+/// Build an r2d2 pool that opens `eager` connections now and the rest, up to
+/// `max_size`, on demand.
+///
+/// Connections never expire. An expiry makes r2d2 schedule a repeating reaper
+/// job that nothing cancels when the pool is dropped; on shared threads those
+/// jobs would pile up, one per pool ever opened.
+fn build_pool(
+    manager: DaftSqliteManager,
+    max_size: u32,
+    eager: u32,
+) -> Result<R2d2Pool<DaftSqliteManager>> {
+    R2d2Pool::builder()
+        .max_size(max_size)
+        .min_idle(Some(eager))
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .thread_pool(connect_threads())
+        .build(manager)
+        .map_err(StoreError::from)
+}
 
 /// Reusable handle that hands out writer and reader connections.
 #[derive(Clone)]
@@ -72,17 +120,17 @@ impl Pool {
 
         let writer_mgr =
             DaftSqliteManager::new(path, WRITER_BUSY_TIMEOUT_MS, /* read_only */ false);
-        let writer = R2d2Pool::builder()
-            .max_size(1)
-            .build(writer_mgr)
-            .map_err(StoreError::from)?;
+        let writer = build_pool(writer_mgr, 1, 1)?;
 
         let reader_mgr =
             DaftSqliteManager::new(path, READER_BUSY_TIMEOUT_MS, /* read_only */ true);
-        let reader = R2d2Pool::builder()
-            .max_size(8)
-            .build(reader_mgr)
-            .map_err(StoreError::from)?;
+        let reader = build_pool(reader_mgr, 8, 0)?;
+        // Open one reader now. It reports an unreadable store here rather than
+        // at the first query, and, closing after the writer, it leaves the
+        // WAL sidecars in place, which read-only opens elsewhere depend on.
+        // (`eager: 1` would not do: r2d2 then replaces every connection that
+        // is checked out, in the background.)
+        drop(reader.get().map_err(StoreError::from)?);
 
         Ok(Self {
             inner: Arc::new(PoolInner {
@@ -236,6 +284,50 @@ mod tests {
         let _r1 = pool.reader().unwrap();
         let _r2 = pool.reader().unwrap();
         // Both readers succeed because the reader pool has multiple slots.
+    }
+
+    #[test]
+    fn every_pool_shares_the_connect_threads() {
+        let tmp = TempDir::new().unwrap();
+        let pools: Vec<Pool> = (0..20)
+            .map(|i| Pool::open(&tmp.path().join(format!("{i}.sqlite"))).unwrap())
+            .collect();
+        // r2d2 keeps a handle to its threads in every pool, so a writer or
+        // reader pool with threads of its own is missing from this count.
+        // Tests running alongside can only add to it.
+        assert!(
+            Arc::strong_count(&connect_threads()) > 2 * pools.len(),
+            "some pools started threads of their own"
+        );
+    }
+
+    #[test]
+    fn pools_schedule_no_reaper() {
+        let tmp = TempDir::new().unwrap();
+        let pool = Pool::open(&tmp.path().join("db.sqlite")).unwrap();
+        for p in [&pool.inner.writer, &pool.inner.reader] {
+            assert_eq!(p.max_lifetime(), None);
+            assert_eq!(p.idle_timeout(), None);
+        }
+    }
+
+    #[test]
+    fn readers_open_on_demand() {
+        let tmp = TempDir::new().unwrap();
+        let pool = Pool::open(&tmp.path().join("db.sqlite")).unwrap();
+        assert_eq!(pool.inner.reader.state().connections, 1);
+        let _r1 = pool.reader().unwrap();
+        assert_eq!(pool.inner.reader.state().connections, 1);
+        let _r2 = pool.reader().unwrap();
+        assert_eq!(pool.inner.reader.state().connections, 2);
+    }
+
+    #[test]
+    fn a_closed_store_still_opens_read_only() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("db.sqlite");
+        drop(Pool::open(&path).unwrap());
+        crate::store::connection::open_read_only(&path, READER_BUSY_TIMEOUT_MS).unwrap();
     }
 
     #[test]

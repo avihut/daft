@@ -11,6 +11,9 @@ use daft::shortcuts;
 use std::path::Path;
 
 fn main() -> Result<()> {
+    // First, so that no print can come before it.
+    daft::broken_pipe::install_quiet_exit();
+
     // Parse and apply top-level flags (currently just `-C <path>`) before any
     // other work. This MUST happen before `should_skip_background_tasks` below
     // — its argv-side gate (`skip_startup_tasks_for`) inspects argv[1] to detect
