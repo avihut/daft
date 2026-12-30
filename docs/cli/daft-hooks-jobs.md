@@ -149,6 +149,9 @@ acquires a single-flight file lock and runs three layered passes per repo:
 To disable automatic cleanup: `export DAFT_NO_LOG_CLEAN=1`. Manual pruning
 is always available via `daft hooks jobs prune`.
 
+A cleanup that is interrupted is not started again by the next command; `daft`
+tries again 24 hours after it began.
+
 Cleanup is auto-disabled in CI environments.
 
 The most recent cleanup result is summarized as a footer line in the

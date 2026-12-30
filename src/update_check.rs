@@ -377,7 +377,11 @@ fn update_command_for(method: &InstallMethod) -> String {
 
 /// Spawn a detached background process to check for updates.
 fn spawn_background_check() -> Result<()> {
-    let exe = env::current_exe().context("Could not determine current executable")?;
+    // Resolved, because daft may have been started through a symlink: run as
+    // `daft-start`, it would take `__check-update` for the branch to create.
+    let exe = env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .context("Could not determine current executable")?;
 
     Command::new(exe)
         .arg("__check-update")

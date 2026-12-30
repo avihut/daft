@@ -154,7 +154,11 @@ fn is_cache_stale(cache: &TrustPruneCache) -> bool {
 
 /// Spawn a detached background process to prune stale trust entries.
 fn spawn_background_prune() -> Result<()> {
-    let exe = env::current_exe().context("Could not determine current executable")?;
+    // Resolved, because daft may have been started through a symlink: run as
+    // `daft-start`, it would take `__prune-trust` for the branch to create.
+    let exe = env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .context("Could not determine current executable")?;
 
     Command::new(exe)
         .arg("__prune-trust")

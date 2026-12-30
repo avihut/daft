@@ -3,6 +3,8 @@
 //! Mirrors the trust_prune.rs pattern: every daft invocation calls
 //! maybe_clean_logs(), which checks a 24h cache and spawns a detached
 //! `daft __clean-logs` child if stale. Single-flight enforced via flock.
+//! The child records that it started before it touches a store, so a cleanup
+//! that dies is retried a day later, not by the next command.
 //! Zero latency on the hot path.
 
 use anyhow::{Context, Result};
@@ -22,7 +24,11 @@ const CACHE_VERSION: u32 = 1;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LogCleanCache {
     pub version: u32,
+    /// When a cleanup last finished; 0 if none ever has.
     pub cleaned_at: i64,
+    /// When a cleanup last started, whether or not it finished.
+    #[serde(default)]
+    pub attempted_at: Option<i64>,
     #[serde(default)]
     pub last_summary: Option<LastSummary>,
 }
@@ -79,6 +85,7 @@ pub fn run_clean_logs() -> Result<()> {
     if lock_file.try_lock_exclusive().is_err() {
         return Ok(()); // another cleanup is running
     }
+    record_attempt(&cache_path()?)?;
 
     // Iterate all repos under the state dir.
     let jobs_dir = crate::daft_state_dir()?.join("jobs");
@@ -152,36 +159,61 @@ fn load_cache(path: &PathBuf) -> Option<LogCleanCache> {
     serde_json::from_str(&s).ok()
 }
 
-fn write_cache_with_summary(summary: Option<LastSummary>) -> Result<()> {
-    let now = SystemTime::now()
+fn unix_now() -> Result<i64> {
+    Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("System clock error")?
-        .as_secs() as i64;
+        .as_secs() as i64)
+}
+
+/// Note that a cleanup is starting, keeping what is known about the last one
+/// that finished.
+fn record_attempt(path: &PathBuf) -> Result<()> {
+    let previous = load_cache(path);
+    let cache = LogCleanCache {
+        version: CACHE_VERSION,
+        cleaned_at: previous.as_ref().map_or(0, |c| c.cleaned_at),
+        attempted_at: Some(unix_now()?),
+        last_summary: previous.and_then(|c| c.last_summary),
+    };
+    save_cache(path, &cache)
+}
+
+fn write_cache_with_summary(summary: Option<LastSummary>) -> Result<()> {
+    let now = unix_now()?;
     let cache = LogCleanCache {
         version: CACHE_VERSION,
         cleaned_at: now,
+        attempted_at: Some(now),
         last_summary: summary,
     };
-    let path = cache_path()?;
+    save_cache(&cache_path()?, &cache)
+}
+
+fn save_cache(path: &PathBuf, cache: &LogCleanCache) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).ok();
     }
-    let s = serde_json::to_string_pretty(&cache)?;
-    fs::write(&path, s)?;
+    let s = serde_json::to_string_pretty(cache)?;
+    fs::write(path, s)?;
     Ok(())
 }
 
+/// Stale when no cleanup has finished *or started* within the TTL.
 fn is_cache_stale(cache: &LogCleanCache) -> bool {
-    let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_secs() as i64,
-        Err(_) => return true,
+    let Ok(now) = unix_now() else {
+        return true;
     };
-    let age = now - cache.cleaned_at;
-    !(0..=CACHE_TTL_SECONDS).contains(&age)
+    let recent = |at: i64| (0..=CACHE_TTL_SECONDS).contains(&(now - at));
+    !recent(cache.cleaned_at) && !cache.attempted_at.is_some_and(recent)
 }
 
 fn spawn_background() -> Result<()> {
-    let exe = env::current_exe().context("Could not determine current executable")?;
+    // Resolved, because daft may have been started through a symlink: run as
+    // `daft-start`, it would take `__clean-logs` for the branch to create.
+    let exe = env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .context("Could not determine current executable")?;
     Command::new(exe)
         .arg("__clean-logs")
         .stdin(Stdio::null())
@@ -208,6 +240,7 @@ mod tests {
         let c = LogCleanCache {
             version: 1,
             cleaned_at: 1745740800,
+            attempted_at: Some(1745740790),
             last_summary: Some(LastSummary {
                 removed_invocations: 3,
                 removed_jobs: 12,
@@ -219,6 +252,7 @@ mod tests {
         let back: LogCleanCache = serde_json::from_str(&s).unwrap();
         assert_eq!(back.version, 1);
         assert_eq!(back.cleaned_at, 1745740800);
+        assert_eq!(back.attempted_at, Some(1745740790));
         assert_eq!(back.last_summary.unwrap().removed_jobs, 12);
     }
 
@@ -227,6 +261,40 @@ mod tests {
         let c = LogCleanCache {
             version: 1,
             cleaned_at: 0,
+            attempted_at: None,
+            last_summary: None,
+        };
+        assert!(is_cache_stale(&c));
+    }
+
+    #[test]
+    fn a_cleanup_that_never_finished_is_not_retried_at_once() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("log-clean.json");
+        // As an older daft wrote it: finished long ago, no `attempted_at`.
+        fs::write(
+            &path,
+            r#"{"version":1,"cleaned_at":1745740800,"last_summary":
+               {"removed_invocations":3,"removed_jobs":12,"freed_bytes":9,"reason":"auto"}}"#,
+        )
+        .unwrap();
+        assert!(is_cache_stale(&load_cache(&path).unwrap()));
+
+        record_attempt(&path).unwrap();
+
+        let c = load_cache(&path).unwrap();
+        assert!(!is_cache_stale(&c));
+        // `daft hooks jobs --all` still reports the last one that finished.
+        assert_eq!(c.cleaned_at, 1745740800);
+        assert_eq!(c.last_summary.unwrap().removed_jobs, 12);
+    }
+
+    #[test]
+    fn a_cleanup_that_never_finished_is_retried_after_a_day() {
+        let c = LogCleanCache {
+            version: 1,
+            cleaned_at: 0,
+            attempted_at: Some(unix_now().unwrap() - CACHE_TTL_SECONDS - 60),
             last_summary: None,
         };
         assert!(is_cache_stale(&c));
@@ -241,6 +309,7 @@ mod tests {
         let c = LogCleanCache {
             version: 1,
             cleaned_at: now + 100_000,
+            attempted_at: None,
             last_summary: None,
         };
         assert!(is_cache_stale(&c));
